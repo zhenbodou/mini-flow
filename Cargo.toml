@@ -1,0 +1,10 @@
+[workspace]
+members = ["engine", "flows"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-channel = "2"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+toml = "1.2.3+spec-1.1.0"
