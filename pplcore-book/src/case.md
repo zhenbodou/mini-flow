@@ -1,8 +1,12 @@
 # 综合走读：带一帧杂物视频走完十二站
 
-把前面几个章节合起来读。现在你拿到一个问题：「日志里已经有一个 0.83 的杂物框，为什么界面没报警？」目标是确定一条记录在哪里失去报警资格。下表的图节点和过滤器顺序来自城管仓 T4 生成图，帧号、位置、分数和规则用于推演。
+> **🎯 本章目标**  
+> 把前面所有章节合起来，跟一帧真实业务的视频走完全程。现在你拿到一个问题：  
+> **"日志里已经有一个 0.83 的杂物框，为什么界面没报警？"**  
+> 读完你要能指出这条记录在哪一站、因为什么失去了报警资格，并知道每一站该查什么。  
+> 下表的图节点和过滤器顺序来自城管仓 T4 生成图；帧号、位置、分数和规则用于推演，不是设备输出。
 
-## 先画清父图和子图
+## 1. 先画清父图和子图
 
 <details class="source"><summary>读源码 · 视频父图的输入、两条线和子图边界</summary>
 
@@ -45,11 +49,18 @@ ports = [ "MainGraphInference:out",]
 
 </details>
 
+用图引擎教程（`engine/graph-guide.md` 第 8.12 节）的读法：
 
-这里可以直接用图教程第 8.12 节的读法。名叫 MainGraphInference 的节点，其 ty 是 video。再向下找名为 video 的图，才会看到具体卡片。父图入口接到 converter:frame，converter 的 out 接到 main_graph_preprocess:inp。父图的输出来自 MainGraphInference:out。
+- 父图入口 `inp` 接到 `converter:frame`；
+- `converter:out` 接到 `main_graph_preprocess:inp`；
+- `main_graph_preprocess:out` 接到 `MainGraphInference:inp`；
+- `MainGraphInference` 的 `ty` 是 `"video"` —— 这不是注册节点类型，而是一个**子图名**。向下找名为 `video` 的图，才会看到具体卡片分支；
+- 父图输出 `out` 来自 `MainGraphInference:out`。
+
+在 `video` 子图里，杂物（`SUNDRYSTACK`）有关的路径是：
 
 ```text
-city_video_all
+city_video_all（父图）
    converter → main_graph_preprocess → MainGraphInference
                                              │ 打开 video 子图
                                              ▼
@@ -62,51 +73,39 @@ city_video_all
                                 sundry_alert → skip_exporter
 ```
 
-图中的其他共享分支和服务输出省略。别将这张局部图当成整个服务的完整接线。
+图中的其他共享分支和服务输出这里省略；**别把这张局部图当成整个服务的完整接线**。
 
-## 第 1 到第 6 站，框是从哪里来的
+## 2. 第 1～6 站：框是从哪里来的
 
-| 站 | 动作 | 纸上新增的记录 |
+| 站 | 动作 | 纸上新增/变化的记录 |
 |---:|---|---|
-| 1 | 输入视频帧 | frame_id=42，pts=1680，原图 1920×1080 |
-| 2 | 主图预处理 | 假设创建了 item 10，类别 IMAGE，范围为整图 |
-| 3 | 卡片分支和推理入口 | 当前信封未跳过、IMAGE 可见，进入组批 |
-| 4 | 制作输入 | BGR、1280×768、KeepRatio，记录矩阵与来源 10 |
-| 5 | 解码 | 假设两类分数为 0.12、0.83，胜者为第二类 urban_sundry |
-| 6 | 还原并去重 | 假设模型框为 (200,200,400,400)，原图框为 (300,300,600,600)，保留为 item 57 |
+| 1 | 输入视频帧 | `frame_id = 42`，`pts = 1680`，原图 1920×1080 |
+| 2 | 主图预处理 | 创建 `item 10`，类别 `IMAGE`，范围整图 |
+| 3 | 卡片分支和推理入口 | 信封未跳过、`IMAGE` 可见，进入组批 |
+| 4 | 制作输入 | BGR、1280×768、KeepRatio，记录坐标矩阵 `mat` 与来源 `item_idx=10` |
+| 5 | 解码 | 假设两类分数为 0.12、0.83，胜者是第二类 `urban_sundry` |
+| 6 | 还原并去重 | 假设模型框 `(200,200,400,400)`，乘逆矩阵得原图框 `(300,300,600,600)`，保留为 `item 57` |
 
-第 6 站的 57 与第 2 站的 10 是不同记录。10 描述输入整图，57 才描述检出物。若日志只看到 IMAGE，先检查是否调用了模型、是否正确读了第二列和是否在 NMS 保留。
+**逐站回顾：**
 
-## 第 7 到第 9 站，报警入口看得见这个框吗
+- **第 1 站：** `FrameConverterV2` 把解码后的画面包成 `FrameResult`，挂上平台下发的布控规则。
+- **第 2 站：** `MainGraphPreprocess` 先看 `skipped`（这里为 false），必要时搬设备内存/转颜色，然后调用 `add_item("IMAGE", 整图框)` 创建 item 10。注意：**10 是 IMAGE 目标，描述"输入整张图"**。
+- **第 3 站：** 检测节点 `sundry_det_sync_inf` 按 `image_process.class_names=["IMAGE"]` 选到这个目标；它不被 `filtered_nodes` 屏蔽，所以进入 `Batching`。
+- **第 4 站：** `CropResize` 把整图裁成 1280×768（KeepRatio，缩放 2/3，有效内容 1280×720），生成裁剪图 `Image`：带新的 `mat`、`item_idx.idx = 10`。
+- **第 5 站：** 模型输出第一层表每行 6 列：`[building 分数, sundry 分数, x1, y1, x2, y2 偏移]`。这一行是 `[0.12, 0.83, ...]`：
+  - 粗筛看 max 分数 0.83 ≥ 0.1（`score_thresh`）→ 通过；
+  - 最终类别取 `argmax` → `urban_sundry`；
+  - 锚点 + 偏移得到模型框，乘逆矩阵回原图 → `(300,300,600,600)`；
+  - NMS 后保留。
+- **第 6 站：** `add_normed_item("urban_sundry", rect, normed_rect)` 分配 `item_id = 57`。**57 和 10 是不同记录**：10 描述输入整图，57 才描述检出的杂物。
 
-<details class="source"><summary>读源码 · 城管锁定的 0.6.50 怎样筛选输入</summary>
+> **排查提示：** 如果日志里只看到 `IMAGE`，先检查三件事：模型是否真的执行了？输出是否读对了第二列（`urban_sundry`）？NMS 之后是否保留了这个框？
 
-**V · pplcore-std 0.6.50**　`src/nodes/sync_inference.rs` 第 194～213 行
+## 3. 第 7～9 站：报警入口看得见这个框吗
 
-```rust,ignore
-}
+### 第 7 站：重排（Reorder）
 
-let arc_frame = env.unpack();
-let frame = arc_frame.read().await;
-let items: Vec<_> = frame
-    .items
-    .values()
-    .filter(|item| {
-        self.class_names.contains(&item.category)
-            && !item.filtered_nodes.contains(&self.node_id)
-    })
-    .map(|x| x.item_id)
-    .collect();
-drop(frame);
-if items.is_empty() {
-    self.out.send(env.repack(arc_frame)).await.ok();
-} else {
-    self.batching.push((items, arc_frame, env.repack(())));
-}
-false
-```
-
-</details>
+如果比当前序号更小的信还没到，后面推完的框可能已经就绪，但跟踪节点还没收到它。城管生成图里用的是**裸名 `Reorder`**（`flow-rs` 的实现）：
 
 <details class="source"><summary>读源码 · flow-rs 的裸名 Reorder</summary>
 
@@ -161,6 +160,14 @@ node_register!("Reorder", Reorder);
 
 </details>
 
+它和 `pplcore_std::Reorder` 相似：按 `partial_id` 从 `seq_id` 连续放出。但**注册名不同**（裸名 vs 带前缀），不要假设两个实现逐字一致。
+
+### 第 8 站：跟踪（IoUTracker）
+
+假设 `item 57` 被分到 `track_id = 17`。
+
+如果本次这条轨迹被跟踪逻辑筛掉（比如 `num_valid < min_boxes` 或 `max_score < sigma_h`），0.6.50 的跟踪器会把 `related_nodes` 里的地址写进目标的 `filtered_nodes`：
+
 <details class="source"><summary>读源码 · 跟踪结果与 filtered_nodes 的写入</summary>
 
 **V · pplcore-std 0.6.50**　`src/nodes/trackers/iou_tracker.rs` 第 149～181 行
@@ -203,18 +210,66 @@ node_register!("Reorder", Reorder);
 
 </details>
 
+图里 `sundry_track` 的 `related_nodes` 包含 `MainGraphInference::sundry_alert`——所以一旦被跟踪器过滤，**报警节点就看不见 `item 57`**（虽然它还在 `frame.items` 里）。
 
-7. **重排**。如果比当前序号更小的信还没到，后面的框可能已经推完，跟踪节点仍未收到。裸名注册见 flow-rs 0.8.42 的实现，它和标准库带前缀的节点分别存在。
-8. **跟踪**。假设 item 57 被分到 track 17。若本次轨迹被跟踪逻辑筛掉，0.6.50 的代码会把相关节点地址写入 item.filtered_nodes。图里 sundry_track 的 related_nodes 包含 MainGraphInference::sundry_alert。
-9. **报警入口**。AlarmV2 要能找到匹配事件的动态规则。general_alarm 收集候选时还要看该项是否屏蔽了当前节点。若命中屏蔽，item 57 仍在 frame.items 里，却没有进入这次报警的候选列表。
+### 第 9 站：报警入口（AlarmV2）
 
-对照一个实际版本差异。0.6.50 的同步推理输入筛选这里检查 node_id；本书主讲的 0.6.65 还检查 embeded_node_id 与 server_node_id。用另一个版本的断点推断屏蔽行为会有偏差。谁写入了地址、谁检查了地址、两边用的字符串是否完全一致，都要一起看。
+`AlarmV2` 要能：
 
-## 第 10 到第 12 站，为什么今天不报，下一次才报
+1. 在帧的 `task_info` 里找到匹配当前事件的**动态规则**（`AlarmRule`），校验通过；
+2. `schema_version` 对应的事件名在 `alarm_configs` 里存在；
+3. 收集候选时，目标没有在 `filtered_nodes` 里屏蔽本节点。
 
-10. **静态筛选**。假设本轮规则有效门槛为 0.5，目标面积 90,000 像素²，大小已通过，区域在多边形内且未被屏蔽。0.83 的这条候选继续留在列表里。
-11. **视频历史**。假设这是轨迹 17 第一次出现，规则需要持续两秒，窗口显然没满。本次到这里就可能被拦截。将来窗口通过了，还要判断冷却期、框合并以及重复事件。
-12. **写结果**。若各关都通过，默认后处理根据输出类型和接口版本组织报警。选 item 且走 V2 分支时，会看到 ruleId、areaIds、eventType、targets 等字段写入目标报警记录。若这里能找到输出而界面仍无结果，下一步要继续查输出适配和服务传递。
+如果第 8 站已经屏蔽，或者动态规则没匹配上，`item 57` 就进不了这次报警的候选列表。
+
+**版本差异对照（很重要）：**
+
+<details class="source"><summary>读源码 · 城管锁定的 0.6.50 怎样筛选输入</summary>
+
+**V · pplcore-std 0.6.50**　`src/nodes/sync_inference.rs` 第 194～213 行
+
+```rust,ignore
+}
+
+let arc_frame = env.unpack();
+let frame = arc_frame.read().await;
+let items: Vec<_> = frame
+    .items
+    .values()
+    .filter(|item| {
+        self.class_names.contains(&item.category)
+            && !item.filtered_nodes.contains(&self.node_id)
+    })
+    .map(|x| x.item_id)
+    .collect();
+drop(frame);
+if items.is_empty() {
+    self.out.send(env.repack(arc_frame)).await.ok();
+} else {
+    self.batching.push((items, arc_frame, env.repack(())));
+}
+false
+```
+
+</details>
+
+- **0.6.50 的同步推理**只检查 `node_id`；
+- **本书主讲的 0.6.65** 还额外检查 `embeded_node_id` 和 `server_node_id`。
+- 用另一个版本的断点推断屏蔽行为会偏差。**谁写了地址、谁检查了地址、两边字符串是否完全一致**，要一起看。
+
+## 4. 第 10～12 站：为什么今天不报，下一次才报
+
+| 站 | 动作 | 结果 |
+|---:|---|---|
+| 10 | 静态筛选 | 假设本轮有效门槛 0.5、目标面积 90,000（通过大小）、在多边形内且未被屏蔽 → 0.83 候选继续 |
+| 11 | 视频历史 | 假设是轨迹 17 第一次出现、规则要求持续 2 秒 → 窗口没满，本次到这里就可能被拦截；以后通过还要看冷却、合并、重复 |
+| 12 | 写结果 | 各关都通过后，默认后处理按输出类型和接口版本组织报警；若这里能查到输出而界面还是没有，继续查输出适配和服务传递 |
+
+第 10 站：0.83 > 0.5，面积 `300×300 = 90,000`（按 1000×1000 推演），ROI 内、非屏蔽 → 通过。
+
+第 11 站：轨迹 17 第一次出现，`window_duration_filter` 的窗口还没满（或者最旧位/票数不足）→ 被拦。**这不是模型或框的问题，而是"还要再观察一会儿"。**
+
+第 12 站：V2 目标报警写入：
 
 <details class="source"><summary>读源码 · V2 目标报警写入</summary>
 
@@ -256,6 +311,10 @@ node_register!("Reorder", Reorder);
 ```
 
 </details>
+
+这条 V2 报警写在 `item_result` 的报警字段里，包含 `ruleId`、`areaIds`、`eventType`、`subType`、`targets`、`level`、`labels`。如果日志里能在 postprocess 找到这条记录，而界面没有，下一步就是查输出协议/服务传递。
+
+### describe 怎么帮你找"第一道拒绝的过滤器"
 
 <details class="source"><summary>读源码 · 描述中如何挑选首个失败过滤器</summary>
 
@@ -302,8 +361,11 @@ if *PPLCORE_RS_DESCRIBE {
 
 </details>
 
+开启 `PPLCORE_RS_DESCRIBE` 后，`general_alarm` 会从 `item_filter_status` 里找**第一条 `false`** 记录，写成 `Filtered` 和对应 `filter_name`。
 
-## 给自己留一份排查笔记
+> **⚠️ 重要提醒：** 如果某个过滤器没有调用 `describe_filter`，或者 `item_filter_status` 里**没有记录**（`unwrap_or(&default_vec)` 拿到空列表），循环不会设置 `filtered`，最后可能显示 `Passed`。所以 **`Passed` 不能单独证明所有过滤器都执行过**。要把候选数量、是否开启 describe、以及最终写入位置一起看。
+
+## 5. 留一份排查笔记模板
 
 ```text
 图名 / 配置路径 / 实际依赖版本 =
@@ -311,13 +373,33 @@ if *PPLCORE_RS_DESCRIBE {
 输入类别 / 来源 item_id / 批内下标 =
 输出张量名 / 列号 / 矩阵 / 解码结果 =
 新 item_id / category / score / track_id =
-是否能被当前报警节点看见 =
+是否能被当前报警节点看见（filtered_nodes / 动态规则）=
 事件 / 规则 ID / 区域 ID / 有效阈值 =
 第一个明确返回 false 的过滤器 =
-alarm 写入的位置 / 输出协议版本 =
+alarm 写入的位置（item / frame）/ 输出协议版本 =
 ```
 
-开启 describe 后，这份 general_alarm 会从状态列表中寻找首个失败记录。注意没有记录时可能走默认空列表，最后显示 Passed。因此 Passed 不能单独证明所有过滤器都执行过。需要把候选数量、是否记录 describe 和最终写入位置一起看。
+## 6. 四个问题，决定你能否独立跟查一张卡
 
-如果你能说明「框存在」「进入报警候选」「通过全部规则」「结果送达用户」四件事分别在哪里验证，就已经可以开始独立跟查一张卡了。
+如果你能说明这四件事分别在哪里验证，就已经可以开始独立跟查一张卡了：
 
+1. **框存在吗？** —— 模型是否执行、解码结果、NMS 后是否保留、`frame.items` 里有没有 `item 57`；
+2. **进入报警候选了吗？** —— 是否被 `filtered_nodes` 屏蔽、动态规则是否匹配、类别/过滤器第一关；
+3. **通过全部规则了吗？** —— 静态筛选、时间窗口、冷却、合并、去重，第一个 false 在哪；
+4. **结果送达用户了吗？** —— postprocess 写了什么、输出协议版本、编码、服务传输。
+
+## 7. 自测
+
+1. 父图里 `MainGraphInference` 的 `ty = "video"` 是什么意思？从哪里继续往下看？
+2. 第 4 站的 `item_idx = 10` 和第 6 站的 `item 57` 分别代表什么？
+3. 一条 0.83 的杂物框在 0.6.50 和 0.6.65 两个版本里，`filtered_nodes` 屏蔽检查有什么差异？
+4. 如果 describe 显示 `Passed`，能保证所有过滤器都执行过吗？为什么？
+
+<details><summary>参考答案</summary>
+
+1. 它是一个子图名；向下找名为 `video` 的子图，里面才是具体的卡片分支节点。
+2. `item 10` 是 `IMAGE` 目标，代表输入整图；`item 57` 是检测出的 `urban_sundry` 目标，有自己的框。
+3. 0.6.50 的 `SyncInference` 只检查 `node_id`；0.6.65 还检查 `embeded_node_id` 与 `server_node_id`，屏蔽判定可能不同。
+4. 不能。若过滤器没有写 `describe_filter` 记录，`item_filter_status` 里可能没有该目标的记录，代码取空列表后不会发现 false，于是显示 `Passed`。
+
+</details>

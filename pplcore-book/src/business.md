@@ -1,8 +1,26 @@
 # 合并、重复事件与最终报警
 
-实际视频规则在冷却后又插入两个带 [megcity] 前缀的处理器。前缀属于完整注册名。当前仓库还有 `[megcity]threshold_filter`，但这条卡的 JSON 写的是无前缀的 `threshold_filter`。看到同名 Rust 文件先查宏注册字符串，否则很容易一路读错。
+> **🎯 本章目标**  
+> 冷却之后，视频规则还插入了两个业务过滤器：一个把同一堆的碎框合成大框，一个防止轨迹断了重建导致重复上报。最后再由 postprocess 写报警结果。读完你要能回答：  
+> 1. 为什么有了 NMS，还需要 `combination_filter`？  
+> 2. `event_duplicate_filter` 在普通冷却之外防的是什么？  
+> 3. `output_type = item` 和 `frame` 分别怎么写结果？"没有框也要报警"怎么表达？  
+> 4. 为什么"两个人、三个框、一条报警"可以同时存在？
 
-## 为什么同一堆物体需要合并框
+## 1. 先注意两个名字：注册名要带前缀
+
+实际视频规则在冷却后又插入两个带 `[megcity]` 前缀的处理器：
+
+```text
+[megcity]combination_filter
+[megcity]event_duplicate_filter
+```
+
+**前缀属于完整注册名。** 当前仓库里还有一个 `[megcity]threshold_filter`，但这条卡的 JSON 写的是**无前缀**的 `threshold_filter`。看到同名 Rust 文件，先查宏 `register_filter_v2!("...")` 里注册的完整字符串，否则很容易一路读错实现。
+
+下面分别看这两个过滤器做了什么。
+
+## 2. 为什么同一堆物体需要合并框：`combination_filter`
 
 <details class="source"><summary>读源码 · 按类别挑选、计算关系和搜索分组</summary>
 
@@ -152,12 +170,58 @@ item_results.retain(|item| {
 
 </details>
 
+用大白话走一遍：
 
-例子里两块杂物属于同一堆。假设相交关系把它们归入一组，框一为 (100,100,200,180)，框二为 (180,120,270,230)。组的最左和最上取最小值，最右和最下取最大值，得到 (100,100,270,230)。代码还会按面积选代表、保留其分数、检查包含关系，再改写代表项。最终报警框可能比任何一个单独检测框都大。
+1. **按类别挑选要合并的框**：
+   - `params.categories = ["urban_sundry"]` → 只有 `urban_sundry` 进入 `item_list`（准备融合）；
+   - 其他类别的 `item_id` 放进 `keep_idx2`，后续保留不动。
+2. **算哪些框"相交/够近"**：`intersection_area(item_list, gap=102)` 根据 `gap` 参数判断两个框是否该算一组。
+3. **DFS 找连通分组**：从某个框出发，把所有和它相交/够近的框递归找出来，成为一组；这一组从 `box_idx_set` 中移除，继续下一组。
+4. **给每组算外接框**：
+   - `min_x/min_y` 取该组所有框的左/上最小值；
+   - `max_x/max_y` 取右/下最大值；
+   - 于是得到一个覆盖整组的大框；
+   - **选面积最大的那个框作为"代表"**，保留它的分数 `i[largest].0.score`。
+5. **去掉被包含的重复组**：`filter_contained_boxes(merge_box_list, iou=0.7)` 把互相包含/高度重叠的合并框再去掉一部分（`delete_idx_set`）。
+6. **改写代表目标**：把代表项的 `rect` 改成合并后的大框，并重新算 `normed_rect`。
+7. **保留候选**：
+   - 不在融合类别里的项（`keep_idx2`）保留；
+   - 代表项（`keep_idx`）保留；
+   - 被融合掉的其他碎片项（既不在 `keep_idx2` 也不在 `keep_idx`）**删除**。
 
-这和 NMS 的区别可以手画出来。NMS 往往只留原有高分框。这里可能产生一个覆盖多个碎片的外接框，而且它发生在业务筛选之后。先前做过 ROI 判断，也不自动意味着新框的每个角仍在区域内。
+### 手算一个合并例子
 
-## 为什么有了 cooldown 还要去重
+两块杂物属于同一堆，假设相交关系把它们归入一组：
+
+```text
+框一：(100, 100, 200, 180)   宽 100，高 80
+框二：(180, 120, 270, 230)   宽 90， 高 110
+```
+
+外接框：
+
+```text
+min_x = min(100, 180) = 100
+min_y = min(100, 120) = 100
+max_x = max(200, 270) = 270
+max_y = max(180, 230) = 230
+合并框 = (100, 100, 270, 230)
+```
+
+代码还会按面积选代表框、保留代表的分数，最后把代表项的 `rect` 改写成 `(100,100,270,230)`。**最终报警框可能比任何一个单独检测框都大。**
+
+### 它和 NMS 的区别
+
+| | NMS（模型后处理） | combination_filter（业务） |
+|---|---|---|
+| 什么时候发生 | 模型解码完成后，**进入报警前** | 业务筛选（类别/大小/分数/ROI/mask/时间/冷却）**之后** |
+| 目的 | 去掉同一个目标的重复检测框 | 把同一堆的多个碎片合成一个整体 |
+| 结果 | 留原有高分框 | **可能产生新的外接框**，改写代表框 |
+| 风险 | — | 先前 ROI 判断是对原框做的，合并后的新框四角可能超出 ROI——代码不会重新做 ROI 检查 |
+
+## 3. 为什么有了冷却还要去重：`event_duplicate_filter`
+
+**场景：** 轨迹断掉重建后，原来的 `track_id = 17` 可能变成 `36`。按轨迹做冷却时，新 ID 没有历史，冷却拦不住。`event_duplicate_filter` 再按"同 ROI、冷却时间内、位置是否几乎没变"拦一层。
 
 <details class="source"><summary>读源码 · 两个框的实际差异公式</summary>
 
@@ -221,12 +285,33 @@ item_results.retain(|item| {
 
 </details>
 
+读法：
 
-轨迹断掉重建后，原来的 17 可能变成 36。按轨迹做冷却时，新 ID 可能没有历史。事件去重再看同 ROI、冷却时间内的历史位置，尽量防止同一处反复上报。当前 JSON 的 diff_thresh 为 0.01，代码使用严格小于。
+1. 取 `atom_fps`（帧率配置，由 preprocess `set_atom_fps` 等准备），当 `pts` 缺失时按 `1000/atom_fps × frame_id` 估算时间；
+2. `cooldown_duration_ms = cooldown_duration × 1000`；
+3. **清理旧历史**：`events_history` 只保留 `pts - history_pts < cooldown_duration_ms` 的记录；
+4. 对当前每个候选，遍历**同一 ROI** 的历史记录，算 `get_diff(item.normed_rect, history_rect)`；
+5. 如果 `diff < diff_thresh`（严格小于，当前 JSON 配置 `0.01`），认为和刚报过的太相似 → 删除候选；
+6. 当前帧通过的候选之后会写入 `events_history`（源码后续逻辑）。
 
-**两处值得亲自设断点的细节**。这一版 combination_filter 重算 normed_rect 时，分母取的是合并框自己的宽高；这和标准检测器按整图宽高归一化不同。紧接着 event_duplicate_filter::get_diff 算的是 |Δx1| + |Δx2| + |Δ宽| + |Δ高|，没有单独使用 y1、y2。两个相同大小的矩形如果只竖直平移，这个公式可能得到 0。遇到上下两个位置被看成相似时，先记录合并前后 normed_rect 与最终 diff。这是静态阅读中能复核的风险，尚未在实际视频上验证误报或漏报。
+### 两处需要亲自留意的细节（静态阅读发现的风险）
 
-## 最后一关，item 和 frame 怎样选择
+1. **`normed_rect` 的分母**：上一节 `combination_filter` 重算 `normed_rect` 时用的是
+   ```text
+   x1 / mergebox.width,  y1 / mergebox.height, ...
+   ```
+   ——**除以合并框自己的宽高**，而不是标准检测器那样除以**整图宽高**。这样得到的是"框相对于自身外接框"的比例。而 `event_duplicate_filter` 拿 `item.normed_rect` 去和 `history_rect` 比 diff，就可能在两套不同的归一化尺度之间比较。
+2. **`get_diff` 的公式没有直接用到 y1/y2**：它算的是
+   ```text
+   |x1-x1'| + |x2-x2'| + |width-width'| + |height-height'|
+   ```
+   两个**大小相同**的矩形如果只是**竖直平移**（x、宽、高都不变，y 变了），这个公式可能得到 0，从而被误判为"重复"。
+
+> **⚠️ 说明：** 这两点是针对当前版本源码的静态阅读发现，**尚未在实际视频上验证是否真的造成误报/漏报**。遇到"上下两个位置被当成相似"或"合并后去重异常"，先记录合并前后的 `normed_rect` 和最终 `diff` 值，再判断。
+
+## 4. 最后一关：item 和 frame 两种输出
+
+所有过滤器跑完后，进入报警后处理（`postprocess`）：
 
 <details class="source"><summary>读源码 · 调用报警后处理</summary>
 
@@ -245,11 +330,11 @@ item_results.retain(|item| {
         postprocess.run(frame_result, &roi_items, rule, &mut intermediate_info);
     }
 }
-//monitor新增：记录报警数目
-if let Some(ref profile) = self.profile {
 ```
 
 </details>
+
+### 4.1 `output_type = "frame"`：报整帧（适合"没有目标"的事件）
 
 <details class="source"><summary>读源码 · Frame 结果如何考虑候选与 alarm_flag</summary>
 
@@ -321,6 +406,8 @@ match output_type {
 
 </details>
 
+### 4.2 `output_type = "item"`：报在目标上
+
 <details class="source"><summary>读源码 · Item 路径如何组织目标</summary>
 
 **A · pplcore-rs 1.7.91**　`src/general_alarm_v2/v2/postprocesses/general_postprocess.rs` 第 375～415 行
@@ -371,7 +458,48 @@ match &schema_version {
 
 </details>
 
+两者对比：
 
-杂物卡用 item，目标本身承担报警信息。若业务是某区域无人值守，恰恰可能一个框也没有。此类设计可选 frame，业务判断成立时为相应 ROI 设置 alarm_flag。默认帧级逻辑会检查候选为空且标志为假的情况。只把输出类型改成 frame，不会自动产生「无人」这个业务判断。
+| | `item` 输出 | `frame` 输出 |
+|---|---|---|
+| 报警写在哪 | 每个通过的目标的报警字段（`item_result.push_alarm`） | 整帧的报警字段（`frame_result.push_alarm`） |
+| 什么时候用 | 有明确目标的事件（杂物堆放、暴露垃圾……） | 没有目标也要报的事件（区域无人、未戴安全帽区域为空、物品消失……） |
+| 没有候选时 | 不会有这条报警 | 默认跳过；除非过滤器给对应 ROI 设置了 `internal_info.alarm_flag[roi_id] = true` |
+| 常见字段 | V2：`ruleId`、`areaIds`、`eventType`、`subType`、`targets`、`level`、`labels` | V2：`ruleId`、`areaIds`、`eventType`、`targets` 等 |
 
-**收尾练习**：原始画面上两个人、检测结果三个框、最后一条区域报警，三种数量是否必须相同？不必。框可以被过滤或合并，区域可以只产生一条帧级事件，业务结果数并不等于模型行数。
+> **💡 重要：** 对于"某区域没人"这类**帧级事件**，需要：
+> 1. 报警 JSON 里 `"output_type": "frame"`；
+> 2. 业务过滤器在条件成立时设置 `alarm_flag[roi_id] = true`。
+>
+> **只把 `output_type` 改成 `frame` 不会自动产生"无人"这个业务判断。**
+
+## 5. 数量不必相等
+
+最后做一道收尾题：
+
+> 原始画面上 2 个人、检测结果 3 个框、最后一条区域报警——这三个数量必须相同吗？
+
+不必：
+
+- 一个人身上可能有多个碎片框（合并/过滤后变少）；
+- 一些框会被 ROI/mask/分数/时间/冷却删除；
+- 帧级事件可以没有目标框，靠 `alarm_flag` 产生一条区域报警；
+- 合并会改写代表框，一个框可能代表原来多个。
+
+**业务结果数量不等于模型输出行数。**
+
+## 6. 自测
+
+1. `combination_filter` 和 NMS 都能"减少框"，它们的输入/时机/结果有什么不同？
+2. `event_duplicate_filter` 解决冷却管不住的什么问题？它比较的是 `rect` 还是 `normed_rect`？
+3. 帧级事件没有目标框时，postprocess 为什么会跳过？什么情况下不跳过？
+4. 本章提到的 `combination_filter` 中 `normed_rect` 的计算和标准检测器有什么不同？可能导致什么后果？
+
+<details><summary>参考答案</summary>
+
+1. NMS 在模型后处理阶段、进入报警前，对同一目标的重复框保留高分框、压制重叠框；`combination_filter` 在业务筛选之后，把相邻同类碎片合成一个更大的外接框，可能产生新框并改写代表项，且合并后不再重新做 ROI 检查。
+2. 解决轨迹 ID 重建（如 17→36）导致按轨迹冷却失效、同一处反复上报的问题；比较的是 `item.normed_rect`（与历史同 ROI 记录的 normed 框）。
+3. 默认帧输出在 `candidates.is_empty()` 且对应 ROI 的 `alarm_flag` 不为 true 时 `continue` 跳过；如果过滤器把 `alarm_flag[roi_id]` 设为 true，就不会跳过。
+4. 它用合并框自己的宽高做分母（`x1 / mergebox.width` 等），而标准检测器用整图宽高归一化；下游若拿两套 `normed_rect` 比较（如去重 diff），尺度可能不一致，需要实际验证。
+
+</details>

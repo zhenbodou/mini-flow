@@ -1,17 +1,30 @@
 # 一帧里装了哪些东西
 
-假设摄像头送来第 42 帧。把它想成一份大家接力填写的记录。左栏放图片，右栏放每个目标的结果。下面的 ID 为讲解自定，源码不保证 IMAGE 恰好是 0。
+> **🎯 本章目标**  
+> 认识贯穿全书的"工单"：`FrameResult` 和它里面的 `ItemResult`、`Image`。读完你要能回答：  
+> 1. 一帧里除了原图，还存了哪些东西？  
+> 2. 哪些 ID 分别回答什么问题，为什么不能混用？  
+> 3. 为什么代码里到处都是 `read().await`、`write().await` 和 `drop(frame)`？
+
+![一帧结果长什么样](frame.svg)
+
+## 1. 先把"信封"和"工单"分开
+
+假设摄像头送来第 42 帧。沿着图流动的东西有两层：
 
 ```text
-Envelope.info    partial_id=7   from_addr=3   skipped=false
-└─ ArcFrameResult
-   ├─ frame_id=42   pts=1680
-   ├─ images["original_image"] → 宽、高、像素格式、像素存储、矩阵
-   ├─ items[10] → IMAGE，覆盖整张图
-   ├─ items[21] → person，框 A，track_id=5
-   ├─ items[22] → face，框 B，属性字典、关键点……
-   └─ binds → [(21,22)]
+Envelope（信封，图引擎用）
+  ├─ info.from_addr   = 3       从哪条流来
+  ├─ info.partial_id  = 7       排序用序号
+  ├─ info.skipped     = false   这一帧是否被标记跳过
+  └─ 正文：ArcFrameResult
+        └─ FrameResult（工单，业务用，所有节点共同修改）
 ```
+
+> **🏭 打个比方：**  
+> `Envelope` 是快递单（从哪来、第几件、要不要跳过）；`FrameResult` 是包裹里大家一起接力填写的工单；`ItemResult` 是工单上每个目标的一张"小票"。
+
+## 2. 读出源码：`FrameResult`、`ItemResult`、`Image`
 
 <details class="source"><summary>读源码 · FrameResult 与 ArcFrameResult</summary>
 
@@ -43,11 +56,6 @@ pub type FrameResultWithLock = RwLock<crate::dr::Dr<FrameResult>>;
 pub type ArcFrameResult = crate::with::With<Arc<FrameResultWithLock>, pyo3::PyObject>;
 #[cfg(not(feature = "python"))]
 pub type ArcFrameResult = crate::with::With<Arc<FrameResultWithLock>>;
-
-impl From<FrameResult> for ArcFrameResult {
-    fn from(value: FrameResult) -> Self {
-        let frame = Arc::new(RwLock::new(crate::dr::Dr::new(value)));
-        #[cfg(not(feature = "python"))]
 ```
 
 </details>
@@ -107,31 +115,136 @@ pub struct Image {
 
 </details>
 
+## 3. 逐项翻译成大白话
 
-## 这几个 ID 不可互换
+### `FrameResult`（整帧工单）
 
-| 名称 | 回答什么 | 用错时的表现 |
+| 字段 | 白话解释 | 举例 |
 |---|---|---|
-| from_addr | 这封信从哪个地址来 | 把不同流的日志串在一起 |
-| partial_id | 这个信封应排在哪 | 用它查 items 可能查不到 |
-| frame_id / pts | 哪一帧、对应哪个时间位置 | 跳帧后用帧数直接代替秒数 |
-| item_id | 这条结果记录是哪一个 | 属性写到另一个人身上 |
-| track_id | 跨帧看，哪些检测属于同一条轨迹 | 每帧都把同一人当新目标，持续时间累计异常 |
-| item_idx.idx | 裁剪图来自哪个 item_id | 分类结果找不到原对象 |
-| batch_index | 本次模型输入的第几个样本 | 同一帧里多人取到了同一张裁剪图 |
+| `frame_id` | 第几帧 | 42 |
+| `usr_frame_id` | 用户/来源侧的另一套帧号 | 可选 |
+| `pts` | 这一帧的时间位置（毫秒或时间基） | 1680 |
+| `recv_ts` | 收到这帧时的系统时间戳 | 用于耗时统计 |
+| `task_info` | 挂在这帧上的任务/布控信息 | 动态报警规则、流配置等都在这类元信息里 |
+| `items` | **目标小票表**：`item_id → ItemResult` | `items[21]` 是人物框，`items[57]` 是杂物框 |
+| `images` | 图像表，按名字取 | `images["original_image"]` 是原图 |
+| `output_images` | 要输出的图（比如编码后的 JPEG） | `Encode` 节点写入 |
+| `binds` | **同帧内**目标之间的关联 ID 对 | `(21, 22)`：人 21 的脸是 22 |
+| `failed_tracks` | 已结束/丢失的轨迹记录 | 跟踪器写入，供有状态过滤器清理 |
+| `metas` / `metas_record` | 帧级别的元数据/报警记录 | 帧级报警就写在这里 |
 
-在 42 帧里，item 21 和 22 同时出现，用 binds 表示人体和脸的关联。到了 43 帧，人体可能变成另一条 item 记录，跟踪器仍能给它 track_id 5。**同帧的关联和跨帧的连续性是两种不同关系。**
+### `ItemResult`（一张目标小票）
 
-## 为什么到处是 read().await、write().await、drop(frame)
+| 字段 | 白话解释 | 注意点 |
+|---|---|---|
+| `frame_id` / `item_id` | 属于哪帧、本帧内编号 | 由 `add_item` 分配，**每帧重新开始** |
+| `category` | 类别名 | 如 `"person"`、`"fire"`、`"urban_sundry"`、`"IMAGE"` |
+| `rect` | 实际像素框 `(x1,y1,x2,y2)`，还带 `score` | 原点左上，x 右 y 下 |
+| `normed_rect` | 归一化框（除以图宽/高） | 和 `rect` 是两套坐标，别混用 |
+| `score` / `confidence` | 分数/置信度 | 检测模型的 score 在 `rect.score`；不同模型写法略不同 |
+| `quality` | 质量分 | 某些 PF/质量模型会填 |
+| `track_id` | 跨帧身份编号 | 跟踪器分配；0 常表示未跟踪/无效 |
+| `track_state` | 轨迹状态 | `New`/`Update`/`Miss`/`Die` 等 |
+| `keypoints` | 关键点集合 | 回归或热力图模型写入 |
+| `segmentation` | 像素级分割结果 | 语义/实例分割 |
+| `ocr_text` | 识别出的文字 | OCR 模型写入 |
+| `filtered_nodes` | 哪些节点已经"屏蔽"了这个目标 | 例如跟踪器把不合格目标屏蔽给报警节点，让它看不见 |
+| `classified_results` | 分类属性域：`域名字 → Classify` | 例如 `classified_results["age"]` |
+| `regressed_results` | 回归属性域：`域名字 → Regression` | 例如 `regressed_results["pf"]` |
+| `features` | 特征向量 | 某些模型/业务用 |
+| `metas` | 目标的元数据 | 例如 `motion_state`、报警记录 |
+| `describe` | 可解释/调试信息 | 开 describe 时记录过滤器通过/拒绝情况 |
 
-先从里面读别名。FrameResult 放在 Dr 包装中，外面是读写锁，再用 Arc 共享，最外层还有 With 包装，启用 Python 时类型也有区别。第一遍把它读成「多处能持有同一份帧记录，需要按读写规则访问」。
+### `Image`（一张图的"身份证 + 存储把手"）
 
-```rust,ignore
-let frame = arc_frame.read().await;
-let ids: Vec<_> = frame.items.values().map(|x| x.item_id).collect();
-drop(frame); // 释放本次读锁，ids 里的整数仍可用
+| 字段 | 白话解释 |
+|---|---|
+| `blob` | 像素数据存在哪里（主机内存还是设备内存）的把手 |
+| `mat` | 坐标变换矩阵：这张图的坐标 ↔ 原图坐标 |
+| `width` / `height` | 这张图自己的宽高 |
+| `stride` | 每行实际占多少字节（可能含对齐填充） |
+| `nbytes` | 数据总字节数 |
+| `pixel_format` | 颜色/像素格式（BGR、RGB、Gray、Nv12…） |
+| `image_format` | 原始像素还是压缩图（Raw / Jpeg） |
+| `item_idx` | 这张图是从哪个 `item_id` 裁出来的（`idx`），常用于回填属性 |
+
+## 4. 这些 ID 千万不能互换
+
+| 名称 | 回答的问题 | 谁分配 | 用错时会怎样 |
+|---|---|---|---|
+| `from_addr` | 这封信从哪条流/哪个地址来 | 图/上游节点 | 把不同摄像头的数据混在一起看 |
+| `partial_id` | 这封信在图里该排第几 | 上游/图引擎 | 拿它去查 `items` 肯定查不到 |
+| `frame_id` | 第几帧 | 解码/入口 | 时间统计错位 |
+| `pts` | 这一帧对应哪个时间点 | 解码器 | 用帧号直接当秒数，持续时间算错 |
+| `item_id` | 本帧内，这条结果小票是哪一个 | `add_item` | 属性写到另一个目标上 |
+| `track_id` | 跨帧看，这是不是同一个东西 | 跟踪器 | 每帧都当新目标，持续时间累计异常 |
+| `item_idx.idx` | 这张裁剪图来自哪个 `item_id` | 前处理算子 | 分类/属性结果找不到原目标 |
+| `batch_index` | 本次模型输入里的第几个样本 | 组批/推理侧 | 同一帧里多个人拿到了同一张裁剪图或同一行结果 |
+
+再用一个例子记：
+
+```text
+帧 42：
+  items[21] 人 A      items[22] 脸 A     binds = [(21,22)]
+帧 43：
+  items[21] 人 A'     items[22] 脸 A'    track_id 仍然是 5
 ```
 
-读锁允许多个读者。写入新框时要获得写锁。如果还握着读锁，又去等待同一份数据的写锁，可能把自己堵住。SyncInference 先收集整数 ID，再释放读锁，后续按 ID 找回目标。`drop(frame)` 放掉本次访问资格，底层帧仍由其他把手持有。
+- **同帧关联**（`binds`）：在第 42 帧里，脸 22 属于人 21；
+- **跨帧连续性**（`track_id`）：第 43 帧里的人 A' 还是第 42 帧里的那个人，所以 `track_id = 5`。
 
-注意 `frame.items.values()` 来自 HashMap，遍历次序不应当成业务顺序。拿第一个人和第一张脸配对很危险。找回填关系看 item_idx 和 binds，找轨迹看 track_id。
+**这是两种完全不同的关系，用的 ID 也不同。**
+
+## 5. 为什么到处是 `read().await`、`write().await`、`drop(frame)`
+
+先看类型链条：
+
+```text
+ArcFrameResult
+  = With< Arc< RwLock< Dr< FrameResult > > > >
+        │      │       │      │
+        │      │       │      └─ 真正的帧数据（Dr 是包装器，可以直接点字段）
+        │      │       └─ 读写锁：读可以多人同时，写只能一个人
+        │      └─ 引用计数：多个节点/多个持有者共享同一份
+        └─ 外层包装（和 Python 互操作时还带一个 Python 对象）
+```
+
+所以代码里经常这样写：
+
+```rust,ignore
+let frame = arc_frame.read().await;          // 申请读锁
+let ids: Vec<_> = frame.items.values().map(|x| x.item_id).collect();
+drop(frame);                                  // 释放读锁，ids 里的整数仍可用
+```
+
+- **读锁**允许多个读者同时读；**写锁**必须独占。
+- 如果你手里还握着读锁，又去等待同一份数据的写锁，就可能把自己堵住（死锁）。
+- 所以 `SyncInference` 先拿读锁收集一批整数 `item_id`，然后 `drop(frame)` 释放读锁，后面再按 ID 拿写锁修改目标。
+- `drop(frame)` 只是放掉本次访问资格，**不是删掉帧**——底层的帧还被 `Arc` 里的其他把手持有。
+
+> **⚠️ 另一个坑：** `frame.items.values()` 来自 `HashMap`，遍历顺序**不是业务顺序**。不要用"第一个 item 配第一张脸"这种写法。找归属看 `item_idx` 和 `binds`，找跨帧身份看 `track_id`。
+
+## 6. 常见问题
+
+**问：`images["original_image"]` 和 `items[IMAGE]` 是一回事吗？**  
+不是。前者是**像素本身**（一张 `Image`：宽高、格式、内存、矩阵）；后者是**一个目标小票**，类别叫 `"IMAGE"`，范围覆盖整张图。下游节点按类别选目标时靠 `items[IMAGE]`，真正裁图时从 `images["original_image"]` 取像素。见 [entry.md](entry.md)。
+
+**问：为什么 `FilterBase::run` 里 `item_results.retain(...)` 删掉了候选，整帧的 `frame.items` 还在？**  
+因为过滤器拿到的是 `Vec<&mut Dr<ItemResult>>`——一个**引用的列表**。`retain` 只是让这个列表不再包含某些引用，帧的 `items` 字典里记录还在（除非你通过引用改了字段）。这个设计方便追踪"谁被哪道关删了"。
+
+**问：`item.rect.score` 和 `item.confidence` 有什么区别？**  
+它们都是分数类字段，但由不同阶段/模型写入。检测器通常把检测分数放在 `rect.score`；分类/PF 可能写 `confidence` 或 `classified_results`/`regressed_results`。**下游过滤器读哪个字段，要看具体过滤器的实现**，不能想当然。
+
+## 7. 自测
+
+1. 一帧里 `items[21]` 和下一帧的 `items[21]` 一定是同一个物体吗？为什么？
+2. `partial_id` 和 `item_id` 都能当"编号"，为什么不能用 `partial_id` 查 `frame.items`？
+3. 你拿到 `ArcFrameResult`，想先遍历所有 `item_id`，再逐个修改目标，应该怎么拿锁才不会卡住？
+
+<details><summary>参考答案</summary>
+
+1. 不一定。`item_id` 每帧分配，同一物体在下一帧可能是别的 `item_id`；跨帧是不是同一个物体要看 `track_id`。
+2. `partial_id` 是消息在图里的排序序号（`Envelope.info` 里的值），不是目标表的键；`frame.items` 的键是 `item_id`。
+3. 先 `read().await` 收集 `Vec<item_id>`，再 `drop(frame)` 释放读锁；然后需要修改时再 `write().await` 拿写锁。不要握着读锁去等写锁。
+
+</details>

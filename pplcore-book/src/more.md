@@ -1,6 +1,14 @@
 # OCR、分割和输出图片分别做什么
 
-## OCR 把一串位置解释成文字
+> **🎯 本章目标**  
+> 除了最常用的检测 + 属性 + 关键点，标准库还支持文字识别、像素级分割和报警图片编码。读完你要能回答：  
+> 1. OCR 模型输出怎样变成一串文字？  
+> 2. 分割模型给每个像素分配什么，`mask` 和报警里的 `mask_filter` 为什么不是一回事？  
+> 3. `Encode` 节点在什么条件下才会把画面编码成 JPEG？
+
+## 1. OCR：把一串位置解释成文字
+
+文字识别模型（如 `OcrRec`）一般是"给一张文字条小图，按位置输出每个字符最可能是什么"。它不直接认识汉字/字母，认识的是**字典下标**。
 
 <details class="source"><summary>读源码 · 从输出张量取每个位置最可能的字符</summary>
 
@@ -22,7 +30,6 @@ fn fill_item(
     let mut pred_index_array = vec![];
     let mut scores_array = vec![];
 
-    // https://git-core.megvii-inc.com/FaceTeam/snapx/baseocr/-/blob/39c780e6cd05bc2ba74f48a7b2cbf124f061f37a/baseocr/models/textrecog/decoders/crnn_decoder.py#L87
     let out_arr = out_arr.view().permuted_axes(IxDyn(&[0, 3, 1, 2]));
     let (n, w, c, h) = (
         out_arr.shape()[0],
@@ -46,12 +53,6 @@ fn fill_item(
             let max_idx = ndarray.argmax_skipnan().unwrap();
             let tmp_char = &self.dictionary.dict[max_idx];
 
-            debug!("row scores after softmax: {:?}", ndarray);
-            debug!(
-                "max_idx: {}, dict_str: {}, max_score: {}",
-                max_idx, self.dictionary.dict[max_idx], ndarray[max_idx]
-            );
-
             if tmp_char != &self.dictionary.padding_token
                 && tmp_char != prev_char
                 && (self.dictionary.unknown_token.as_ref() != Some(tmp_char))
@@ -66,10 +67,22 @@ fn fill_item(
 
 </details>
 
+按顺序理解：
 
-OcrRec 使用字典把索引解释成字符。读这里先看四维数组怎样重排，再看沿哪个轴逐个位置遍历。每个位置对候选做 softmax，拿最大索引查字典，还会处理前一个字符和特殊 token。举个简化例子，连续两个位置都偏向字母 A，解码器需要判断它是一个字符跨两个位置，还是确实有两个 A。要核查 padding token 和重复字符规则。字典顺序错误时，置信度可以很高而整串文字全错。
+1. 取输出张量（通常形状是某种 `(N, T, ...)` 的时间步 × 字符类别），`permuted_axes` 把轴重排到方便遍历的 `(N, W, ...)`，再 reshape 成每个时间步一行。
+2. 字典里存了所有可能的字符（包括两个特殊 token：`padding_token` 填充符、`unknown_token` 未知符）。**字典的顺序必须和模型训练时的字符表一致**。
+3. 对每个时间步 `row` 做 `softmax` 得到每个字符的概率，取最大值的下标 `max_idx`，再从字典查出字符 `tmp_char`。
+4. 过滤规则：
+   - 不是 `padding_token`；
+   - 不是 `unknown_token`；
+   - 和**前一个字符不同**（`tmp_char != prev_char`）——这是 CTC 类解码常见规则：连续重复的字符合并成一个，避免"两个时间步都偏爱 A"被读成 "AA"。
+5. 满足条件的加入 `pred_index_array` / `scores_array`，最后组成识别文本。
 
-## 分割为每个位置分配类别
+> **⚠️ 小白避坑：** 如果字典顺序错了（比如模型训练用 `0->空格, 1->A`，配置里把顺序写反了），模型置信度会很高，但整串文字全错。遇到"OCR 输出乱码"，先核对字典文件和模型是否配对。
+
+## 2. 分割：给每个像素分配类别
+
+检测框只描述"外围矩形"；**语义分割**给图像上每个空间位置都分配一个类别标签。
 
 <details class="source"><summary>读源码 · 类别轴最大值和掩码门槛</summary>
 
@@ -117,14 +130,40 @@ fn postprocess(
 
 </details>
 
+读法：
 
-检测框只描述外围矩形，语义分割还给每个空间位置一个类别。这里在类别轴上找最大项，索引加一以留出 0，再对最大原始值做 sigmoid。超过 mask_threshold 才保留该标签，否则变成 0。假设三个通道最大值在下标 1，转换后分数 0.82，门槛 0.7，就得到标签 2。还要看后续区域处理和最小像素数量。这个 mask 是模型输出，与报警规则中「屏蔽某片区域」的 mask_filter 意义不同。
+1. 模型输出 `masks_pred` 形状类似 `[N, C, H, W]`（每个像素在 C 个类别上的分数）。
+2. 沿**类别轴（Axis(1)）**找最大值 `argmax`：
+   - `+1` 是为了给"背景/无目标"留出标签 0；
+   - 用最大值对应的原始值做 `sigmoid` 当置信度；
+   - 超过 `mask_threshold` 才保留该类别标签，否则赋 0（背景）。
+3. 先 `resize_nearest` 到模型输入尺寸 `(input_height, input_width)`，再 resize 到原图 `(frame_height, frame_width)`。
+4. 对每个标签 `1..=max`，统计该类别像素数量，**超过 `min_mask_num_per_object`** 才作为有效 mask 输出（太小的碎片不要）。
+5. 最终收集 `masks`、`labels`、`scores` 组成 `Segmentation`。
 
-## Encode 何时会产生 JPEG
+**手算简化例子：** 某个像素的三个类别原始值分别是 `(0.2, 0.9, 0.4)`：
+
+- `argmax` 是下标 1（值 0.9），加 1 得到标签 2；
+- `sigmoid(0.9) ≈ 0.71`（如果原始值不是 logit 而是已经过 sigmoid 的要按具体实现核对）；
+- 若 `mask_threshold = 0.7`，`0.71 > 0.7` → 保留标签 2；否则变成 0。
+
+### 分割 mask vs 报警 mask_filter
+
+这是两个完全不同的东西，只是中文都叫"掩码"：
+
+| | 分割模型的 mask | 报警 `mask_filter` 的屏蔽区 |
+|---|---|---|
+| 是什么 | 模型输出的像素级类别/区域 | 平台上画的"不想管"多边形 |
+| 存在哪 | `ItemResult.segmentation` | 动态布控规则 `AlarmRule.mask_areas` |
+| 谁用 | 下游业务（面积统计、区域判断等） | 报警过滤器链：落在屏蔽区里的目标被删掉 |
+
+## 3. `Encode`：什么时候生成报警 JPEG
+
+前面讲的是模型推理链。最后输出侧还有一步：把**报警画面**编码成 JPEG 放进 `output_images`，供客户端展示。这个节点是 `pplcore_std::Encode`。
 
 <details class="source"><summary>读源码 · 检查上下文与报警状态</summary>
 
-**S · pplcore-std 0.6.65**　`src/nodes/encode.rs` 第 75～107 行
+**S · pplcore-std 0.6.65**　`src/nodes/encode.rs` 第 75～164 行
 
 ```rust,ignore
 async fn initialize(&mut self, ctx: &Context, _: ResourceCollection) {
@@ -159,54 +198,90 @@ async fn exec(&mut self) -> Result<()> {
                 if has_alarm {
                     for target in &self.params.targets {
                         let images = target.extract(&self.params, &frame);
-                        // 这里不会卡住，因为 encoder 目前不是并行节点，不会和别人争抢读写锁
+                        ...
+                    }
+                }
+            }
+            {
+                let mut frame = frame.write().await;
+                frame.output_images.extend(output_images.into_iter());
+            }
+        }
+    }
+    self.out.send(envelope).await.ok();
+}
 ```
 
 </details>
+
+关键条件：
+
+1. `!self.skip(&envelope).await`：帧带 `skipped` 标记就跳过编码；
+2. `self.is_image` 在 `initialize` 里看节点上下文名是否包含 `"image"`——图片仓不需要编码；
+3. `has_alarm`：遍历所有 `frame.items`，任一目标 `has_alarm()`，或者整帧 `frame.has_alarm()`，**且不是图片仓**，才进入编码；
+4. 否则 `has_alarm` 为假，**不会生成任何 JPEG**。
+
+命中后：
 
 <details class="source"><summary>读源码 · 编码并合并到 output_images</summary>
 
 **S · pplcore-std 0.6.65**　`src/nodes/encode.rs` 第 108～140 行
 
 ```rust,ignore
-                let mut worker = self.encoder.worker.lock().await;
-                for (uri, image) in images {
-                    debug!("frame_id({}) encode image({uri})", frame.frame_id);
-                    let image = image.as_ref();
-                    if let Some(encoded_image) = worker.encode(image.as_mpp_ref()).await
-                    {
-                        output_images.insert(
-                            uri,
-                            Image {
-                                nbytes: encoded_image.len(),
-                                stride: encoded_image.len(),
-                                blob: encoded_image.into(),
-                                pixel_format: PixelFormat::BGR,
-                                image_format: ImageFormat::Jpeg,
-                                width: image.width,
-                                height: image.height,
-                                mat: vec![].into(),
-                                batch_size: 1,
-                                item_idx: None,
-                            },
-                        );
-                    }
-                    debug!("frame_id({}) encoded", frame.frame_id);
-                }
-            }
-        }
-    }
+let mut worker = self.encoder.worker.lock().await;
+for (uri, image) in images {
+    debug!("frame_id({}) encode image({uri})", frame.frame_id);
+    let image = image.as_ref();
+    if let Some(encoded_image) = worker.encode(image.as_mpp_ref()).await
     {
-        let mut frame = frame.write().await;
-        frame.output_images.extend(output_images.into_iter());
+        output_images.insert(
+            uri,
+            Image {
+                nbytes: encoded_image.len(),
+                stride: encoded_image.len(),
+                blob: encoded_image.into(),
+                pixel_format: PixelFormat::BGR,
+                image_format: ImageFormat::Jpeg,
+                width: image.width,
+                height: image.height,
+                mat: vec![].into(),
+                batch_size: 1,
+                item_idx: None,
+            },
+        );
     }
+    debug!("frame_id({}) encoded", frame.frame_id);
 }
-self.out.send(envelope).await.ok();
 ```
 
 </details>
 
+- 按 `params.targets`（默认是整帧，也可按类别裁剪目标图）提取要编码的图；
+- 用编码器 worker 编码成 JPEG 字节，放进 `Image`（`image_format = Jpeg`、`pixel_format = BGR`、`mat` 为空）；
+- 写入 `frame.output_images[uri]`，下游输出节点会把它们带回客户端。
 
-Encode 检查跳过标记、上下文是否被识别成图片模式、帧或目标是否已有报警。当前这个实现的 has_alarm 条件包含 !self.is_image。命中后再根据 targets 提取要编码的图，成功编码后把 JPEG 记录写入 output_images。这个阶段发生在业务输出侧。模型调试图的存储走另一条路径，打开模型 dump 不会替业务生成报警。
+> **⚠️ 和模型调试图的区别：** 模型调试图（`PPLCORE_STD_DUMP_MODELS`、`debug_mode`）是**排障旁路**，不走 `Encode`，也不会因为报警标志而生成；`Encode` 是**业务输出**，只有出现报警（或帧报警）且不是图片仓时才编码。两者不要混淆。
 
-**三个排障方向**：文字乱码看标签表，分割区域全黑看输出轴和阈值，有框却没有报警 JPEG 则先确认图里是否接了 Encode、上下文类型和报警标志。
+## 4. 三个排障方向
+
+| 现象 | 先查什么 |
+|---|---|
+| OCR 结果乱码/全是错字 | 字典顺序、特殊 token、时间步重排与连续重复过滤规则 |
+| 分割结果全黑/区域全空 | 输出轴顺序（NCHW/NHWC）、类别轴 `argmax`、`mask_threshold`、`min_mask_num_per_object` |
+| 有框、有报警，但没有报警 JPEG | 图里有没有接 `Encode` 节点、节点上下文名是否被识别为图片仓、`has_alarm`（目标/帧）是否真的为真、是否被 `skipped` |
+
+## 5. 自测
+
+1. OCR 解码时为什么要过滤 `padding_token`、`unknown_token` 和"和前一个字符相同"？
+2. 分割输出里 `argmax + 1` 的 `+1` 是为了什么？`mask_threshold` 不满足时会怎样？
+3. 分割 `ItemResult.segmentation` 和报警 `mask_filter` 有什么区别？
+4. `Encode` 在什么条件下不会生成 JPEG？至少说出三种。
+
+<details><summary>参考答案</summary>
+
+1. 过滤填充符/未知符避免把无意义占位和未知字符拼进文本；过滤与前一个字符相同的重复项用于处理 CTC 式解码中连续时间步输出同一字符的情况。
+2. 给背景/无目标保留标签 0；不满足阈值时该像素标签被置为 0（背景）。
+3. 前者是模型输出的像素级类别/区域，存在 `ItemResult.segmentation`；后者是平台规则里画的"屏蔽区"多边形，由报警 `mask_filter` 删除落在其中的目标。
+4. 帧带 `skipped`；节点上下文名包含 `image`（图片仓）；目标与帧都没有报警标志（`has_alarm` 为假）。
+
+</details>

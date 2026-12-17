@@ -1,4 +1,16 @@
-# 一帧图像的旅程
+# 一帧图像的旅程 · PPLCore 标准库与算法仓开发（零基础友好版）
+
+这本书从"完全不懂视觉和 Rust"出发，讲清楚 `/data/algorithm_warehouse/pplcore-rs-std`（crate `pplcore-std` 0.6.65）里的节点、图像前处理、模型推理、后处理 Filler、跟踪与报警过滤器，以及算法仓的三层配置和开发流程。
+
+## 怎么读
+
+- 第一次接触：先读[零基础也能读懂](src/zero.md) → [四道工序](src/four_steps.md) → [全书导读](src/start.md) → [综合走读](src/case.md)。
+- 按数据流顺读：从[第一篇](src/SUMMARY.md)一路读下去。
+- 要动手开发：看[算法仓开发技能总览](src/skill.md)、[自定义过滤器](src/custom.md)、[能看见框为什么没有报警](src/debug.md)。
+- 遇到不认识的词查[小白词典](src/glossary.md)。
+- 配套前置教程：[图引擎讲解](../engine/graph-guide.md)。
+
+## 构建与阅读
 
 在此目录执行 `mdbook build`，打开 `book/index.html`。也可以运行 `mdbook serve --hostname 127.0.0.1 --port 3000`，在浏览器访问本机 3000 端口。
 

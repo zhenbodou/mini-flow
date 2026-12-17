@@ -1,8 +1,26 @@
 # Model 与 ModelSession 如何分工
 
-把 SyncInference 的一行 `self.model.exec(&batch).await?` 放大。它包含选会话、准备实际输入、调用后端、收集输出、回填结果等多项工作。想看耗时或定位错误，要先找准是哪一段。
+> **🎯 本章目标**  
+> 把 `SyncInference` 里那一行 `self.model.exec(&batch).await?` 放大来看。读完你要能回答：  
+> 1. `Model` 和 `ModelSession` 各自管什么？为什么要有两层？  
+> 2. 一个模型目录里可以有多个不同 `batch_size` 的模型文件，执行时怎么选？  
+> 3. 为什么经常听到"三个 batch 数"？`Model::exec` 返回的整数到底是什么？  
+> 4. 输出是怎么从设备取回来交给 Filler 的？
 
-## 初始化阶段，先把可用的模型列出来
+## 1. 先打个比方
+
+| 角色 | 现实类比 | 负责什么 |
+|---|---|---|
+| **Model** | 模型总管 / 前台 | 管理所有档位的会话、选一个来执行、持有唯一一份 Filler、对外提供 `exec` |
+| **ModelSession** | 按批量规格分身的机器 | 真正持有 `mpp::Session`：准备输入张量、绑定输入、提交执行、拿输出 |
+| **Filler** | 翻译员 | 把输出张量解释成框/属性/关键点，写回 `FrameResult` |
+
+> **💡 一句话记住：**  
+> **Model 决定"用哪个会话、结果交给谁翻译"；ModelSession 负责"这一次具体怎么把数学模型跑起来"。**
+
+## 2. 初始化阶段：Model 怎么把会话建起来
+
+### 2.1 路径可以是单条，也可以是多档位
 
 <details class="source"><summary>读源码 · 单路径与多档位路径</summary>
 
@@ -52,6 +70,13 @@ struct Params {
 
 </details>
 
+`model_path` 可以写成：
+
+- 一条路径（`Single`）：自动配成"节点 `batch_size` 对应这一个模型文件"；
+- 一组 `{ path, batch_size }`（`Multi`）：比如同时准备 batch 1、4、8 三个模型文件。每个档位都会检查 `path.batch_size <= 节点配置的 batch_size`。
+
+### 2.2 同一个模型文件只加载一次：`try_memoize!`
+
 <details class="source"><summary>读源码 · ModelKey、文件与执行会话</summary>
 
 **S · pplcore-std 0.6.65**　`src/models/model/mod.rs` 第 410～447 行
@@ -95,57 +120,94 @@ struct ModelSession {
     exec_num: usize,
     axes_order: AxesOrder,
     debug_save_idx: usize,
+}
 ```
 
 </details>
 
-<details class="source"><summary>读源码 · 能否借输入内存</summary>
+- `ModelKey` 是"加载哪个模型"的三元组：**(框架, 文件路径, 设备)**。
+- `try_memoize!` 像一张缓存表：同一个 `ModelKey` 只真正读文件、`Load_from_bytes` 一次；多个节点/多个会话共用同一个 `ModelFile`。
+- 读文件失败会用 `unwrap()` 直接 panic；框架不匹配则在 `load_from_bytes` 返回错误。
 
-**S · pplcore-std 0.6.65**　`src/models/model/mod.rs` 第 492～521 行
+### 2.3 `ModelSession::new` 里做了什么
+
+把 `ModelSession::new` 的要点列出来（示意，完整代码在 `src/models/model/mod.rs` 约 455～570 行）：
+
+| 步骤 | 白话解释 |
+|---|---|
+| `ComputeNode::load(&key.device)` | 加载执行后端（设备） |
+| `create_session_scoped(max_batch_size)` | 按最大批量创建模型会话 |
+| 遍历模型输入 | 用 `shape.iter().product() == max_batch_size` 区分"索引 tensor 输入"（带 batch 个下标的输入）和真正的图像数据输入 |
+| 猜 `axes_order` | 数据输入 shape 长度不是 batch 总数时，如果 `shape[1] < 5` 判为 NCHW，否则默认 NHWC（**这是启发式，要和模型实际布局核对**） |
+| 检查 `borrow_input` | 多输入、非 UInt8、四维且 `shape[3] > 4` 都关闭借用（见 [tensor.md](tensor.md)） |
+| 为每个输出分配空间 | `session.alloc_output(i, true)` |
+| 建 `DataCache` | `cache_shape[0] = max_batch_size`；记录 dtype、shape、axes_order |
+| `padding = true` | 这一版的 `ModelSession` 固定让会话按 `max_batch_size` 跑，真实样本不足的槽位是 padding |
+
+### 2.4 所有档位共用同一份 Filler
+
+<details class="source"><summary>读源码 · 从 ModelKey 到 FillerRegistry</summary>
+
+**S · pplcore-std 0.6.65**　`src/models/model/mod.rs` 第 113～156 行
 
 ```rust,ignore
-if borrow_input {
-    let inputs = model.file.count_inputs();
-
-    match inputs == 1 {
-        false => {
-            // 多输入不支持 borrow_input
-            borrow_input = false;
-        }
-        true => {
-            let dtype = session.input_dtype(0);
-            let shape = session.input_shape(0);
-            // f32 or NCHW
-            if dtype != mpp::DTypeRef::uint8().into() || (shape.len() == 4 && shape[3] > 4)
-            {
-                borrow_input = false;
-            }
-        }
-    }
-    if borrow_input {
-        session.alloc_input(0, true);
-    }
+let model_framework = params.model_framework;
+let device = params.device;
+for model_path in params.model_path.norm(params.batch_size) {
+    let key = ModelKey {
+        model_framework: model_framework.clone(),
+        model_path: model_path.path,
+        device: device.clone(),
+    };
+    debug!("try to create model session for key: {key:?}");
+    let session = ModelSession::new(
+        key,
+        model_path.batch_size,
+        params.debug_mode,
+        params.name.to_owned(),
+        borrow_input,
+    )?;
+    borrow_input = session.borrow_input;
+    sessions.insert(model_path.batch_size, session);
 }
 
-let outputs_n = model.file.count_outputs();
-for i in 0..outputs_n {
-    session.alloc_output(i, true);
+let session = sessions.first_key_value().unwrap().1;
+let output_names = session.output_names();
+
+{
+    let others = others.as_table_mut().unwrap();
+    others.insert(
+        "output_names".to_owned(),
+        Arg::try_from(output_names.clone()).unwrap(),
+    );
+    others.insert(
+        "axes_order".to_owned(),
+        Arg::try_from(session.axes_order).unwrap(),
+    );
+    others.insert("model_type".into(), params.model_type.clone().into());
+    others.insert("name".into(), params.name.clone().into());
+    others.insert("device_name".into(), device.clone().into());
 }
 
-for i in 0..model.file.count_inputs() {
-    debug!(
+debug!(
+    "try to create model filter for model_type: {}",
+    params.model_type
+);
+let filler = FillerRegistry::get(&params.model_type, others)?;
 ```
 
 </details>
 
+注意两件事：
 
-ModelPathCompat 接受一条路径或一组带 batch_size 的路径。单路径会配上节点的批量大小。多路径逐个检查所写档位不超过节点 batch_size。然后以框架、模型路径和设备组织 ModelKey，创建会话，存入按批量大小排序的 BTreeMap。
+1. `sessions` 是 `BTreeMap<usize, ModelSession>`，键是 `batch_size`，所以天然按档位从小到大排好。
+2. 创建完所有会话后，代码取**最小档位**那个会话的 `output_names`、`axes_order`（`first_key_value()`），连同 `model_type`、`name`、`device_name` 一起传给 `FillerRegistry::get`，**只创建一个 Filler 给所有会话共用**。
 
-Model 负责统筹多档 Session，ModelSession 负责具体一次调用的输入配置、底层执行和输出资源。Model 从最小档会话取输出名字和布局信息，交给一份公共 Filler。因此多档模型要逐档核验类别顺序、输出名、布局和含义。只检查「每个文件能打开」还不够。
+> **⚠️ 推论：** 如果你给了 batch 1、4、8 三个模型文件，它们必须输出名一致、输出顺序一致、含义一致、布局一致。只检查"每个文件都能打开"是不够的。
 
-例如询问 borrow_input 时，当前代码会拒绝多输入；只有一个输入也要看 dtype，非 UInt8 或四维且 shape[3] 大于 4 会被关闭。这里是该版本的具体判断，勿把它当成对所有 Tensor 的通用布局识别算法。
+## 3. 执行阶段：一次 `Model::exec` 的全过程
 
-## 执行阶段，分别数三个 batch
+### 3.1 先按数据量选会话
 
 <details class="source"><summary>读源码 · 怎样从字节数得到选择依据</summary>
 
@@ -153,10 +215,6 @@ Model 负责统筹多档 Session，ModelSession 负责具体一次调用的输�
 
 ```rust,ignore
 pub async fn exec(&mut self, datas: &BatchInput<'_>) -> Result<usize> {
-    #[cfg(feature = "image_rs")]
-    if let Some(control) = self.runtime_dump_control.as_mut() {
-        control.refresh(&mut self.inference_dumper);
-    }
     let batch_size = datas.nbytes() / self.input_size();
     if batch_size == 0 {
         warn!(
@@ -176,13 +234,6 @@ pub async fn exec(&mut self, datas: &BatchInput<'_>) -> Result<usize> {
 
 ```rust,ignore
 let (batch_size, session) = self.sessions.range_mut(batch_size..).next().unwrap();
-
-// 把新增旁路状态临时安装到选中的 batch Session；原推理调用语句保持不变。
-#[cfg(feature = "image_rs")]
-if self.inference_dumper.is_some() {
-    #[cfg(feature = "image_rs")]
-    session.install_inference_dump(pending_inference_dump);
-}
 
 //monitor新增：推理阶段计时
 let monitor_timer = if let Some(ref monitor_profiler) = self.monitor_profiler {
@@ -205,8 +256,8 @@ let real_batch = if monitor_actived() {
 let result = session.exec(datas).await?;
 
 //monitor新增
-if let Some(monitor_timer) = monitor_timer {
-    monitor_timer.finish_success();
+if let Some(timer) = monitor_timer {
+    timer.finish_success();
 }
 
 let mut result_list = vec![];
@@ -219,6 +270,38 @@ for (i, (key, shadow)) in self.outputs.iter_mut().enumerate() {
 ```
 
 </details>
+
+`Model::exec` 的关键逻辑：
+
+1. **算选择依据**：`datas.nbytes() / self.input_size()`，记作 `k`。如果 `k == 0`，警告并直接返回 `Ok(0)`（不执行模型）。
+2. **选会话**：`self.sessions.range_mut(k..).next().unwrap()` 找 **键 ≥ k 的第一个档位**。
+   - 若可用档位是 `{1, 4, 8}`：
+
+| 选择依据 k | 选到的键 | 为什么 |
+|---:|---:|---|
+| 1 | 1 | 正好匹配 |
+| 2 | 4 | 1 太小，4 是第一个够大的 |
+| 4 | 4 | 包含左端点 |
+| 5 | 8 | 4 不够 |
+| 9 | 无 | `next()` 为 `None`，`unwrap()` 会失败 |
+
+3. **执行**：`session.exec(datas).await?` 内部完成真正的模型计算和输出读取。
+4. **包装输出**：对每个输出 `i`，`result.borrow_output(i)` 取回 Tensor，记录首维大小 `size`（`buf.shape()[0]`），用 `shadow.with(buf)` 包成可安全读取的视图，存入 `result_list`。
+5. 之后（下方源码）调用 `self.filler.fill(result_list, datas.data()).await`，后处理耗时也被单独计时。
+
+> **⚠️ 小白避坑：** `range_mut(k..).next().unwrap()` 只保证"找第一个够大的档位"；如果实际选择的 `k` 超过最大档位，会直接 panic。多路径检查只保证每个 `path.batch_size <= 节点 batch_size`，并不保证最大档位能覆盖节点凑出的所有批次。
+
+### 3.2 三个特别容易混的"batch 数"
+
+| 名字 | 怎么算 | 用在哪里 |
+|---|---|---|
+| **真实图片数** | 各分组 `images.len()` 的和 | 调试存图、目标归属、业务样本统计 |
+| **Model 选择依据 `k`** | `datas.nbytes() / self.input_size()` | 决定选哪个 `ModelSession` |
+| **会话实际执行批量** | `padding` 为真时 = 会话 `max_batch_size` | 设备实际一次算多少槽位 |
+
+举例：两张真实图片装在容量为 8 的固定输入内存里。`BatchInput::new` 会把 `nbytes` 改成整块 mem 的字节数（见 [tensor.md](tensor.md)），所以选择依据 `k` 可能对应 8；但真实图片只有 2。**`Model::exec` 最后返回的是选中的会话键（比如 8），不是检出了 8 个目标。**
+
+### 3.3 `ModelSession::exec`：把张量送进设备
 
 <details class="source"><summary>读源码 · 会话里的 padding 和输入 Tensor</summary>
 
@@ -242,18 +325,6 @@ async fn exec(&mut self, datas: &BatchInput<'_>) -> Result<mpp::SessionResult> {
     };
 
     let image_mem = datas.to_tensor(&mut self.data.1, padding).await?;
-
-    // 在原 DataCache 预处理完成后读取真实 image_mem；随后原代码仍会绑定并执行同一 Tensor。
-    #[cfg(feature = "image_rs")]
-    if let Some(pending) = self.inference_dump.as_mut() {
-        // 保存全部真实 batch 样本，固定模型 batch 中额外的 padding 槽位不会落盘。
-        pending.capture_tensor(&image_mem.view(), self.axes_order, datas.batch_num());
-    }
-
-    // println!("img mem shape: {:?}", image_mem.shape());
-    if let Some((idx, tensor)) = self.idx.as_ref() {
-        // 带 tensor_cache indexed_tensor 的都是 bind 模式
-        // FIXME: wait for mpp to fix this type ambiguity
 ```
 
 </details>
@@ -263,8 +334,6 @@ async fn exec(&mut self, datas: &BatchInput<'_>) -> Result<mpp::SessionResult> {
 **S · pplcore-std 0.6.65**　`src/models/model/mod.rs` 第 692～709 行
 
 ```rust,ignore
-profile_begin!(model_exec_timer, &format!("model_exec_timer_{}", self.name));
-
 self.exec_num += 1;
 info!("model {:?} exec start, times: {}", self.name, self.exec_num);
 
@@ -275,47 +344,32 @@ if !self.borrow_input {
 
 let config: mpp::SessionConfig<'static, 'static> = unsafe { std::mem::transmute(config) };
 let result = flow_rs::rt::task::spawn_blocking(move || config.execute().wait()).await?;
-
-if self.debug_mode {
-    for i in 0..result.count_outputs() {
-        let name = result.output_name(i);
-        let tensor = result.borrow_output(i);
-        dump_tensor_npy(
 ```
 
 </details>
 
+按顺序：
 
-设可用键是 1、4、8。`range_mut(k..).next()` 找大于等于 k 的第一个键。纸上先假设每个样本输入大小一致，且没有把额外容量计入 nbytes。
+1. **计算本次会话批量**：`padding` 为真时用 `self.max_batch_size`（本版固定为真），否则用 `nbytes / input_size`。
+2. **拿 SessionConfig**：
+   - `borrow_input` 模式：之前 `borrow_input()` 调用时把 config 暂存在 `self.config` 里，这里 `take()` 拿出来（注释说明必须一直拿着 config，否则做 cv 的那块输入内存会被释放）。
+   - 非 borrow 模式：新配置一个 `session.config(batch_size)`。
+3. **`datas.to_tensor(&mut self.data.1, padding)`**：`DataCache::convert` 把图片整理成输入张量（快路径/复制路径见 [tensor.md](tensor.md)）。
+4. **可选的索引张量**：如果模型有多输入（比如自带 batch 下标 tensor），把 `idx` 张量切到本次 `batch_size` 再绑定。
+5. **调试模式**：可能把输入/输出存成 `.npy`（由 `debug_mode` 和环境变量共同决定）。
+6. **绑定与执行**：
+   - 非 `borrow_input` 时，把刚整理好的 `image_mem` 绑到模型的输入槽位 `self.data.0`；
+   - `spawn_blocking(move || config.execute().wait())` 把阻塞的设备执行放到线程池里，`.await` 等待它完成；
+   - 返回的 `SessionResult` 里可以按序号取输出。
+7. **调试存输出**：`debug_mode` 时把输出逐张存 `.npy`。
 
-| 选择依据 k | 实际选到的键 | 为什么 |
-|---:|---:|---|
-| 1 | 1 | 正好匹配 |
-| 2 | 4 | 1 太小，4 是第一个够大的 |
-| 4 | 4 | 包含左端点 |
-| 5 | 8 | 4 不够 |
-| 9 | 无 | 本处 next 后直接 unwrap，若走到这里会失败 |
-
-多路径的检查保证每个档位不超节点上限，却不保证最大档位足够覆盖节点可能凑出的所有批次。注意这里还有三个相近的数：
-
-1. **真实图片数**，把各分组的 images.len() 加起来。调试图、目标归属和样本统计要看这个数。
-2. **Model 选档依据**，`datas.nbytes() / self.input_size()`。若传入固定 mem 且真实字节非零，BatchInput::new 可能改用整块 mem 的字节数。两张真实图装在八份容量里时，选择依据可能对应 8。
-3. **会话实际配置**，padding 为真时使用会话 max_batch_size。Model::exec 最后返回的是选中会话的键。看到 8 不表示有八个真实目标。
-
-`session.config` 或先前保留的配置用来准备执行。to_tensor 返回实际输入，接着执行绑定等步骤，底层 `config.execute().wait()` 被放入 spawn_blocking。外面可以 await 这份工作，具体设备执行完成仍然要等。源码里还有 unsafe 生命周期处理，理解调用顺序即可，不能脱离原有内存持有关系照抄。
-
-## 返回后发生了什么
-
-对每个输出，按序号 borrow_output，记录键、Shadow 包装的视图和首维大小。Shadow 让需要 Host 读数的逻辑能准备相应视图。然后调用 filler.fill，把输出列表和原先保存的图片分组一起交过去。
+## 4. 输出回来了：Shadow 与 Filler
 
 <details class="source"><summary>读源码 · 按需准备 Host 视图</summary>
 
 **S · pplcore-std 0.6.65**　`src/models/model/shadow.rs` 第 46～83 行
 
 ```rust,ignore
-    compatible: bool,
-}
-
 impl<'a> ShadowWith<'a> {
     pub fn to_host(&mut self) {
         if self.origin.size_in_bytes() != 0 && !self.compatible {
@@ -351,13 +405,20 @@ impl<'a> ShadowWith<'a> {
             self.origin = shadow_mut.into_view();
         }
     }
+}
 ```
 
 </details>
 
+模型输出可能还在**设备内存**里，或者内存拓扑不兼容 CPU 直接读。`ShadowWith` 的做法是：
+
+- 先记录原始输出视图 `origin`；
+- 需要读时调用 `to_host()`：如果 `compatible` 为真（比如输出本来就在主机、连续可读），直接读；
+- 否则准备一块主机 `shadow` 张量，用 `memory_copy` 拷过去，再把 `origin` 指向这份主机视图。
+
 <details class="source"><summary>读源码 · 结果回填与调试旁路</summary>
 
-**S · pplcore-std 0.6.65**　`src/models/model/mod.rs` 第 292～330 行
+**S · pplcore-std 0.6.65**　`src/models/model/mod.rs` 第 292～404 行（摘要）
 
 ```rust,ignore
 let mut max_item_id: Option<usize> = None;
@@ -367,19 +428,7 @@ if self.debug_mode && self.model_type.starts_with("Detector") {
     max_item_id = frame.items.keys().max().copied();
 }
 
-profile_begin!(
-    model_postprocess_timer,
-    &format!("model_postprocess_timer_{}", self.name)
-);
-self.post_time += 1;
-info!(
-    "model {:?} postprocess start, size: {}, times: {}",
-    self.name,
-    result_list.len(),
-    self.post_time
-);
-
-//monitor新增：后处理阶段计时
+// 后处理计时
 let monitor_timer = if let Some(ref monitor_profiler) = self.monitor_profiler {
     if let Some(real_batch) = real_batch {
         Some(monitor_profiler.profile_model_post(real_batch))
@@ -390,18 +439,51 @@ let monitor_timer = if let Some(ref monitor_profiler) = self.monitor_profiler {
     None
 };
 self.filler.fill(result_list, datas.data()).await;
-
-//monitor新增
-if let Some(monitor_timer) = monitor_timer {
-    monitor_timer.finish_success();
-}
-info!(
-    "model {:?} postprocess end, times: {}",
-    self.name, self.post_time
-);
 ```
 
 </details>
 
+最后调用 `self.filler.fill(result_list, datas.data()).await`。具体怎么把一行行数字分给正确的人，是下一章 [filler.md](filler.md) 的内容。
 
-**检查题**：某次 Model::exec 返回 4，frame.items 只多了两个框，是否错了？无法据此判断。4 是档位，两个框是解码与筛选后的目标数。即使真实输入只有一张，也可能产生几十个框或零个框。
+## 5. 监控计时的边界
+
+`Model::exec` 里有三段可观测的时间：
+
+- **图像处理（img_proc）**：在 `SyncInference` 里包住 `ImageOp.proc` 的耗时；
+- **模型执行（exec）**：包住 `session.exec(datas)`（`ModelSession::exec`，含 `to_tensor`、绑定、设备执行、输出读取）；
+- **后处理（post）**：包住 `self.filler.fill(...)`。
+
+注意：
+
+- 这些是**分段耗时**，不包含等批、队列等待、上游解码、输出编码；
+- `padding=true` 时，会话按 `max_batch_size` 跑，统计时要用"真实图片数"而不是会话档位。
+
+## 6. 常见问题
+
+**问：`Model::exec` 返回 4，但 `frame.items` 只多了 2 个框，是错了吗？**  
+不一定。返回值是**选中的会话档位**（如 batch 4），不是框数。框数是 Filler 解码 + 阈值 + NMS 之后的结果，可能是 0～几十个。
+
+**问：为什么模型文件要按 `batch_size` 分档存放？**  
+某些硬件/模型的 batch 是编译期固定的（比如只能 batch1、batch4、batch8），所以提供多个文件，执行时按实际样本数选"第一个够大的档位"。
+
+**问：`spawn_blocking(...).await?` 算异步吗？**  
+算。`config.execute().wait()` 是一个阻塞调用，放到线程池里执行，避免堵住整个协程调度器；外面 `.await` 等它完成。设备执行本身还是要等，只是不阻塞其它任务。
+
+**问：输出为什么要 `Shadow`？直接读不行吗？**  
+输出可能在设备内存、可能不连续、可能要和主机拷贝。`Shadow` 统一处理"如何安全拿到可读视图"，并避免不必要的复制（compatible 时直接读）。
+
+## 7. 自测
+
+1. 可用档位是 1、4、8，`k=5` 会选哪个会话？`k=0` 呢？
+2. 为什么输出名、`axes_order` 只从最小档位会话取一次？这对多档模型有什么要求？
+3. `Model::exec` 返回 8 且 `frame.items` 只有 1 个框，可能吗？为什么？
+4. `ModelSession::exec` 里为什么要 `spawn_blocking`？
+
+<details><summary>参考答案</summary>
+
+1. `k=5` 选 8（第一个 ≥5 的档位）；`k=0` 在选会话之前就警告并返回 `Ok(0)`，不执行。
+2. 因为 `Model` 只创建一个 Filler 给所有会话共用。多档模型文件的输出名、输出顺序、`axes_order`、类别含义等必须一致，否则解码会错位。
+3. 可能。8 是选中的会话档位（或 padding 后的批量），框数由 Filler 解码、阈值、NMS 决定，可能是 0、1 或更多。
+4. `config.execute().wait()` 是阻塞等待设备执行；放到 `spawn_blocking` 线程池里，`await` 等待结果，不阻塞异步调度线程。
+
+</details>

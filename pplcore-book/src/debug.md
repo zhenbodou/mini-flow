@@ -1,20 +1,33 @@
 # 能看见框，为什么还是没有报警
 
-排障时用一个流、一个帧、一个目标、一条规则做最小记录。下面是一张可直接抄用的表。先找出上一站还对、下一站开始不对的边界。
+> **🎯 本章目标**  
+> 算法仓最烦人的问题不是报错，而是"一切看起来正常却没有结果"。读完这一章你要能：  
+> 1. 用一张最小记录表定位是哪一站出问题；  
+> 2. 分清三类诊断手段（张量 debug、存图 dump、describe）各自看什么；  
+> 3. 正确理解监控表上的耗时；  
+> 4. 知道运行时失败该看哪个日志、怎么找第一个因果错误。
+
+## 1. 先建立一条最小记录
+
+排障时用**一个流、一个帧、一个目标、一条规则**做最小记录。下面是一张可直接抄用的表。先找出"上一站还对、下一站开始不对"的边界。
 
 | 环节 | 记录什么 | 发现不对时先查 |
 |---|---|---|
-| 图 | pipeline、图名、节点名、ty、实际加载路径 | 有没有走到预期图片或视频分支 |
-| 收信 | from_addr、partial_id、frame_id、pts、skipped | 是否跳帧，是否拿错流 |
-| 选目标 | 原类别、item_id、filtered_nodes | IMAGE 或属性模型的输入类别 |
-| 预处理 | 原图尺寸、矩形、mat、颜色、输出尺寸 | 裁剪、坐标方向和布局 |
-| 组批 | 分组、样本数、档位、batch_index | 是否把 padding 当作真人 |
+| 图 | pipeline、图名、节点名、`ty`、实际加载路径 | 有没有走到预期图片或视频分支 |
+| 收信 | `from_addr`、`partial_id`、`frame_id`、`pts`、`skipped` | 是否跳帧，是否拿错流 |
+| 选目标 | 原类别、`item_id`、`filtered_nodes` | `IMAGE` 或属性模型的输入类别 |
+| 预处理 | 原图尺寸、矩形、`mat`、颜色、输出尺寸 | 裁剪、坐标方向和布局 |
+| 组批 | 分组、样本数、档位、`batch_index` | 是否把 padding 当作真人 |
 | 解码 | 输出名字、shape、列号、分数、保留框 | 锚点、数值域和 NMS |
-| 跟踪 | item_id、track_id、状态、结束 ID | 类别过滤与轨迹断裂 |
+| 跟踪 | `item_id`、`track_id`、状态、结束 ID | 类别过滤与轨迹断裂 |
 | 报警 | event、ROI、有效规则、每道过滤的真假 | 找第一道拒绝的处理器 |
 | 输出 | item/frame、报警字段、编码结果 | postprocess 和业务输出条件 |
 
-## 三类诊断手段不要混用
+> **💡 排障原则：** 先证明"上一站是对的"，再找"这一站哪里变了"。不要一上来就怀疑模型或去改阈值。
+
+## 2. 三类诊断手段不要混用
+
+### 2.1 原始推理张量 debug（最底层）
 
 <details class="source"><summary>读源码 · 原始推理 debug 开关</summary>
 
@@ -34,93 +47,56 @@ pub fn debug_inference(name: &str, args: &Args) -> bool {
 
 </details>
 
-<details class="source"><summary>读源码 · 环境配置入口</summary>
+- 配置里显式写 `debug_mode = true/false` 时优先读它；
+- 没写时看环境变量 `PPLCORE_STD_INFERENCE_DEBUG`：包含节点名或者等于 `all` 就开启；
+- 开启后，模型执行前后可能把输入/输出张量存成 `.npy` 到输出目录（`ALGO_OUTPUT_PATH` 默认 `output`）；
+- 还有旧开关 `PPLCORE_STD_INFERENCE_DUMP_IMAGE` 等，看具体构建特性。
 
-**S · pplcore-std 0.6.65**　`src/utils/inference_dump.rs` 第 93～123 行
+### 2.2 推理图片转储（最直观）：看模型到底收到了什么图、画出了什么框
 
-```rust,ignore
-fn from_env() -> Result<Option<Self>> {
-    // 只读取唯一正式开关；未配置它时任何旧变量都不能隐式开启 dump。
-    let raw_selectors = std::env::var("PPLCORE_STD_DUMP_MODELS").ok();
-    // 将可选环境变量解析为可选选择器；未配置或全空白都会严格返回 None。
-    let Some(selectors) = parse_optional_selectors(raw_selectors.as_deref())? else {
-        // 没有正式开关时不创建 Dumper，也不会同步设备 Tensor、创建目录或执行文件 IO。
-        return Ok(None);
-    };
-    // 优先使用专用输出目录，避免必须依赖算法全局输出目录。
-    let output_dir = std::env::var("PPLCORE_STD_DUMP_DIR")
-        // 用户提供的字符串直接转换为 PathBuf，目录稍后按样本惰性创建。
-        .map(PathBuf::from)
-        // 未设置专用目录时回退到 ALGO_OUTPUT_PATH/inference_images。
-        .unwrap_or_else(|_| {
-            // ALGO_OUTPUT_PATH 也未设置时保持仓库原有的 output 默认目录约定。
-            PathBuf::from(
-                std::env::var("ALGO_OUTPUT_PATH").unwrap_or_else(|_| "output".to_owned()),
-            )
-            // 使用独立子目录，避免与旧 tensor debug 输出混在一起。
-            .join("inference_images")
-        });
-    // run_id 可由测试任务显式指定，便于一次任务的所有节点聚合到同一目录。
-    let run_id = std::env::var("PPLCORE_STD_DUMP_RUN_ID")
-        // 未设置变量属于正常情况，因此转换成 Option。
-        .ok()
-        // 空字符串没有区分运行的意义，按未设置处理。
-        .filter(|value| !value.trim().is_empty())
-        // 清洗用户输入，阻止斜杠和 `..` 改变目录层级。
-        .map(|value| sanitize_component(&value))
-        // 没有用户值时用时间戳和 pid 生成进程内稳定的默认值。
-        .unwrap_or_else(default_run_id);
+这是 0.6.65 里的一套"存图旁路"，依据仓库 README 与 `src/utils/inference_dump.rs`：
+
+```bash
+# 只配置这一个变量就能开启；不配置/空白时严格关闭（不复制、不建目录）
+export PPLCORE_STD_DUMP_MODELS='detector,classifier,pf'
+export PPLCORE_STD_DUMP_DIR='/tmp/pplcore-reading'
+export PPLCORE_STD_DUMP_MAX_SAMPLES=0       # 0 = 不限制
+export PPLCORE_STD_DUMP_EVERY_N=1            # 每 N 个推理 batch 存一批
+export PPLCORE_STD_DUMP_TOPK=3
+export PPLCORE_STD_DUMP_JPEG_QUALITY=90
 ```
 
-</details>
+**选择器 `PPLCORE_STD_DUMP_MODELS` 支持：**
 
-<details class="source"><summary>读源码 · 运行期间的控制与批次前刷新</summary>
+| 选择器 | 含义 |
+|---|---|
+| `all` | 全部 |
+| `detector` / `classifier` / `classification` / `regressor` / `pf` | 快捷族/名称匹配（`pf` 匹配名称含 PF 的节点） |
+| `family:<detector\|classifier\|regressor\|keypoints\|ocr\|segmentation>` | 按模型族 |
+| `type:<model_type>` | 按 `model_type` |
+| `node:<节点名>` | 按精确节点名（比如 `node:person-pf_attr_sync_inf`） |
 
-**S · pplcore-std 0.6.65**　`src/utils/inference_dump.rs` 第 4607～4645 行
+多个选择器是 **OR** 关系，用英文逗号分隔。**只有 `PPLCORE_STD_DUMP_MODELS` 能开启此功能**；未设置或空白时严格关闭。输出根目录默认 `${ALGO_OUTPUT_PATH:-output}/inference_images`。
 
-```rust,ignore
-/// Web control is separate from the legacy env dumper. Reconfiguration only happens
-/// before a batch, so all preprocessing and results keep the same immutable config.
-pub struct RuntimeDumpControl {
-    handle: glider_monitor::inference_dump::ModelHandle,
-    revision: u64,
-}
+**每个被选中的真实样本会有一个目录**，里面有：
 
-impl RuntimeDumpControl {
-    /// Registration checks MONITOR_OPEN before allocating an ID or accessing controller state.
-    pub fn new(node_name: &str, model_type: &str) -> Option<Self> {
-        let handle = glider_monitor::inference_dump::ModelHandle::register(
-            "pplcore-std",
-            node_name,
-            model_type,
-        )?;
-        Some(Self {
-            handle,
-            revision: 0,
-        })
-    }
+| 文件 | 内容 |
+|---|---|
+| `preprocessed.jpg` | 从真正送入模型的 batch Tensor 按 `batch_index` 和物理 stride 提取并转成可视图的图（NCHW/NHWC、BGR/RGB 已处理） |
+| `result.jpg` | 画了类别、框、检测分数（关键点模型用原图 `Image.mat` 映射回来） |
+| `result.json` | 结果数据；关键点模型有完整标签、原图坐标、分数（`coordinate_space: original_frame`） |
+| `manifest.json` | 元数据/样本归属 |
 
-    pub fn refresh(&mut self, dumper: &mut Option<InferenceDumper>) {
-        let handle = &self.handle;
-        let Some(snapshot) = handle.changed(&mut self.revision) else {
-            return;
-        };
-        if !snapshot.enabled
-            || !snapshot
-                .settings
-                .selected_models
-                .iter()
-                .any(|id| id == handle.id())
-        {
-            *dumper = None;
-            return;
-        }
-        let settings = snapshot.settings;
-        *dumper = Some(InferenceDumper {
-            config: Arc::new(DumpConfig {
-```
+**采样规则很重要：**
 
-</details>
+- 以**完整推理 batch** 为单位采样；`EVERY_N=100` 表示每 100 个推理 batch 完整保存一批，**不是每 100 个人保存一个**；
+- 一批命中时保存批内全部真实图片；剩余 `MAX_SAMPLES` 额度放不下整批时**整批跳过**，不会出现"一张多人图片只保存第一个人的情况"；
+- 固定 batch Session 多出的 padding 槽位不会保存；真实下标不重复保存；
+- 同时支持 `UInt8` 和 `Float32` 输入：Float32 只在命中节点且当前完整 batch 被采样时才做主机复制和 0～255 安全转换，未配置时不做额外转换。
+
+> **⚠️ 为什么 model dump 很有用：** 它能回答"模型实际看到的图对不对（裁剪/颜色/填充）"和"Filler 回填后的框对不对"。如果 `preprocessed.jpg` 就歪了/黑了，问题在前处理；如果 `preprocessed.jpg` 正常而 `result.jpg` 框错，问题在解码/坐标；如果这里都正常但报警没有，问题在报警过滤链。
+
+### 2.3 describe：看每道过滤器放行还是拒绝
 
 <details class="source"><summary>读源码 · 过滤器判定历史</summary>
 
@@ -140,34 +116,29 @@ pub fn describe_filter(
 
 </details>
 
+两个不同的 describe 开关：
 
-1. `debug_mode` 与 PPLCORE_STD_INFERENCE_DEBUG 涉及原有张量调试。配置中显式提供 debug_mode 时优先读取它。
-2. 标准库 0.6.65 的模型图像转储需要相应 image_rs 构建能力。环境选择器路径可指定模型族、类型或节点，源码还包含基于监控的 RuntimeDumpControl。后者在支持注册且设置变化等条件下能在批次前刷新配置。只看 README 的环境示例不足以排除其他路径。
-3. 模型、跟踪的 `PPLCORE_STD_DESCRIBE` 和公共报警库的 `PPLCORE_RS_DESCRIBE` 关注的环节不同。后者还依赖具体过滤器实际调用 describe_filter。没有描述记录未必表示通过，也可能压根没调用。
+- `PPLCORE_STD_DESCRIBE`：标准库里的模型/图像/跟踪/检测描述（如 `add_detector_info`、`add_tracker_info`）；
+- `PPLCORE_RS_DESCRIBE`：`pplcore-rs` 报警过滤器描述；它**依赖过滤器自己真正调用 `describe_filter`**。
 
-在确认实际二进制支持相应功能后，可在准备启动的调试进程环境中采用小样本配置。以下命令只设置变量，不会自动启动程序：
+> **⚠️ 大坑：** 没有 describe 记录**不一定表示通过**，也可能压根没调用。`general_alarm` 找第一个 false；如果该目标的 `item_filter_status` 是空列表，最后可能显示 `Passed`。必须结合候选数量、是否开启 describe、最终写入位置一起判断。
 
-```bash
-export PPLCORE_STD_DUMP_MODELS='node:sundry_det_sync_inf'
-export PPLCORE_STD_DUMP_DIR='/tmp/pplcore-reading'
-export PPLCORE_STD_DUMP_EVERY_N=1
-export PPLCORE_STD_DUMP_MAX_SAMPLES=16
-```
+### 2.4 三种手段怎么选
 
-使用获准的测试图片和独立目录。检查真正的节点名是否匹配，尤其是包装前缀。一个真实样本的目录中重点看 preprocessed.jpg、result.jpg、result.json 和 manifest.json。先看模型真正收到的图，再看回填后的框与属性，最后核对样本归属。读取图片的坐标系和 JSON 的原图坐标可能不同。
+| 你想回答的问题 | 优先用 |
+|---|---|
+| 模型输入/输出的原始数字对不对？ | `debug_mode` / `.npy` |
+| 模型看到的图和画出的框/属性对不对？ | `PPLCORE_STD_DUMP_MODELS` 存图 |
+| 候选被哪道报警过滤器删了？ | `PPLCORE_RS_DESCRIBE`（前提过滤器写了 describe） |
+| 模型节点是否执行、耗时在哪？ | MONITOR 监控表（见下） |
 
-采样以完整批次为单位。若剩余额度只有 2，而下一批有 4 个真实人，整批可能不保存。空目录时依次检查编译特性、进程环境、运行控制、选择器、是否有真实推理、采样额度、目录权限；不要一开始就改模型。
-
-## 监控表上的耗时怎样读
+## 3. 监控表上的耗时怎么读
 
 <details class="source"><summary>读源码 · StageTimer 的成功标记和释放</summary>
 
 **S · pplcore-std 0.6.65**　`src/nodes/monitor.rs` 第 224～261 行
 
 ```rust,ignore
-    success: bool,
-}
-
 impl StageTimer {
     fn new(profiler: Arc<Profiler>, stage: MonitorStage, batch_size: usize) -> Self {
         let active = !profiler.is_dummy();
@@ -197,43 +168,6 @@ impl StageTimer {
         self.active = false;
     }
 }
-
-impl Drop for StageTimer {
-    fn drop(&mut self) {
-        self.record();
-    }
-}
-```
-
-</details>
-
-<details class="source"><summary>读源码 · 按存活状态收集快照</summary>
-
-**S · pplcore-std 0.6.65**　`src/nodes/monitor.rs` 第 263～284 行
-
-```rust,ignore
-fn shared() -> &'static Mutex<HashMap<String, SharedMonitorInfo>> {
-    MONITOR_MODEL_BASE_EXEC_INFO.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn snapshots() -> Vec<MonitorModelBaseExecInfo> {
-    let entries = {
-        let mut guard = lock(shared());
-        guard.retain(|_, entry| entry.owner_count() > 0);
-        guard.values().cloned().collect::<Vec<_>>()
-    };
-
-    let mut responses = entries
-        .iter()
-        .map(|entry| entry.snapshot())
-        .collect::<Vec<_>>();
-    responses.sort_by(|left, right| {
-        left.model_base_info
-            .model_name
-            .cmp(&right.model_base_info.model_name)
-    });
-    responses
-}
 ```
 
 </details>
@@ -258,7 +192,125 @@ pub fn profile_model_post(self: &Arc<Self>, batch_size: usize) -> StageTimer {
 
 </details>
 
+三个分段：
 
-预处理、模型执行、后处理分别计时。端到端还可能包含等批、队列等待、上游解码、规则处理与输出。假设模型执行 12 ms、预处理 3 ms、后处理 4 ms，但第一张图等同批样本用了 100 ms，它的延迟不可能仅靠前三项解释。也不要用总吞吐除以节点实例数就推断每个实例平均分到同样的任务。
+- **ImageProcess**：前处理（裁剪/缩放等）耗时；
+- **ModelExec**：模型执行（含 `to_tensor`、绑定、设备执行、输出读取）；
+- **ModelPost**：后处理（`Filler::fill`）耗时。
 
-观察模型行数时，先看 monitor.rs 的共享条目、owner 计数、快照和 monitor_handler.rs 如何返回信息。一行名字与一个节点实例不保证一一对应。打开大量转储后会增加复制、编码和磁盘开销，应将排错和基准测试分开。
+注意：
+
+- 端到端延迟还包括**等批、队列等待、上游解码、规则处理、输出编码**。假设模型执行 12ms、预处理 3ms、后处理 4ms，但第一张图等同批样本用了 100ms，它的延迟不能只用前三项解释。
+- 监控显示的是**生成的运行时节点名**（例如 `sundry_det_sync_inf`），不是模型目录名或卡片名。
+- 打开大量图片转储会增加复制、编码、磁盘 IO 开销——**排错和性能基准测试要分开做**。
+- 不要用"总吞吐 ÷ 节点实例数"推断每个实例分到相同任务。
+
+## 4. "能看见框，为什么还是没有报警"——逐站排查
+
+按 [case.md](case.md) 的十二站顺序检查：
+
+```text
+1. 框真的生成了吗？
+   → 模型是否执行（class_names 是否选到目标、skipped、动态规则）
+   → 输出列号/映射是否对（存图 result.json 对比）
+   → 分数是否过 score_thresh、NMS 是否保留
+2. 框在 frame.items 里吗？
+   → 查 items 里有没有这个 category 的 item
+3. 报警节点能看见它吗？
+   → filtered_nodes 是否包含了报警节点地址（跟踪器过滤 / 其他节点屏蔽）
+   → 动态规则是否匹配当前事件、schema_version 对应事件名是否存在
+4. 第一道拒绝它的是谁？
+   → 类别表达式 / 大小 / 分数 / ROI / mask / 持续 / 冷却 / 合并 / 去重
+   → 开 PPLCORE_RS_DESCRIBE 看 FilterInfo.filter_name
+5. 冷却/时间是不是在"等"？
+   → 第一次出现窗口没满；刚报过还在冷却期
+6. 结果写出来了吗？
+   → postprocess 是 item 还是 frame？有没有写 alarm 字段？
+   → Encode 是否满足 has_alarm 条件？
+7. 界面/协议层是否丢掉了？
+   → 输出协议版本、ToAlgoResultV2、服务传输
+```
+
+## 5. 运行时/pplinf 失败的排查
+
+### 5.1 去读真正的日志
+
+```bash
+# 找最新日志（按修改时间倒序）
+find dist/test -type f -name '*.log' -printf '%T@ %p\n' | sort -nr | head
+
+# 在 runner 和 server 日志里找第一个因果错误
+rg -n -i -C 8 'panicked|caused by|error|failed|not found|missing field|abort' dist/test -g '*.log'
+```
+
+日志布局（以某个任务 `mask_test` 为例）：
+
+| 路径 | 是什么 |
+|---|---|
+| `dist/test/<plat>/inf/<task>/pplinf_logs/0.server_log.log` | **服务端/算法日志，先看这个**，真正的 panic/反序列化错误在这里 |
+| `dist/test/<plat>/inf/<task>/pplinf_logs/0.log` | runner 日志（启动、传输） |
+| `dist/test/<plat>/inf/{runner_logs,screen_logs}/*.log` | rjob2 runner 与捕获的 stdout |
+| `.../pplinf_logs/0_data.npy`, `0_<tensor>.npy` | 转储的模型输入/输出张量（后处理 bug 的金矿） |
+| `.../report.html`, `report.md`, `result.json` | 评测结果与统计 |
+
+**把这些当后果而不是根因：** `server run failed`、`transport error` / `broken pipe`、Glider 客户端 `unwrap()` panic、退出码 `134`——真正的错误在 `0.server_log.log` 里紧挨着这些包装信息的前面。
+
+### 5.2 常见症状对照
+
+| 症状 | 可能层 | 先查什么 |
+|---|---|---|
+| `pplinf: command not found` | 本地环境 | 激活正确的 venv / 用显式路径 |
+| `libmpp.so not found` / `dynamic library [mpp] is not found` | 镜像库发现 | `.so` 有没有进镜像；`MPP_LIB_PATH` / `LD_LIBRARY_PATH`；生成的 Dockerfile `envs` |
+| 加载模型时 `missing field ...` | 生成图 ↔ 模型契约 | `param.json` → 生成 TOML 的 `model_params` → Rust 反序列化结构体 → 能跑的同类图 |
+| 模型能打开，后处理失败 | 后处理契约 | `model_type` 注册名、输出映射、anchor、类别名、绑定关系；确认 Filler 真的注册了 |
+| 服务能启动，第一个请求才挂 | 延迟初始化 | 模型/图常延迟到第一次 `Analyze` 请求才构建，读那个时刻的日志 |
+| 服务绿了但 0 报警 | 算法结果，不是启动失败 | 分别检查检测数、阈值、ROI、分类分数、过滤器链 |
+| 改了代码/配置但"没效果" | 产物链没走完 | 图没重新生成？镜像没重打？**`tests/pplinf.<plat>.yaml` 的镜像 tag 还是旧的？** |
+
+> **⚠️ 最贵的坑：** 测试 YAML 里还写着旧镜像 tag。`image_pull_policy: Always` 也没用——旧 tag 是不可变的旧镜像。改完源文件必须重新生成图、重新打包，然后把测试 YAML 指到**新的 tag**。
+
+### 5.3 成功标准
+
+1. 跑图生成器，确认生成 TOML 里的关键字段（`model_type`、`model_path`、阈值、`alert_kind`、`bind_relations`）；
+2. 解析改过的 JSON/YAML/TOML 源文件（模板占位符不干扰时）；
+3. 重新打包/推送镜像，记下完整 tag；
+4. 更新 `tests/pplinf.<plat>.yaml` 到新 tag；
+5. 重跑用户的**原命令**；
+6. 要求**退出码 0 且推理完成**——服务启动不等于服务处理完；
+7. 分开报告 frame / processed / detected / alert 数量；**0 报警是算法结论，不是启动失败**。
+
+## 6. 示例：一次存图调试
+
+```bash
+export PPLCORE_STD_DUMP_MODELS='node:sundry_det_sync_inf'
+export PPLCORE_STD_DUMP_DIR='/tmp/pplcore-reading'
+export PPLCORE_STD_DUMP_EVERY_N=1
+export PPLCORE_STD_DUMP_MAX_SAMPLES=16
+```
+
+只设置环境变量不会自动启动程序；用它跑一次测试/服务（确保实际二进制构建带 `image_rs` 能力，节点名精确匹配）。
+
+然后按顺序看一个样本目录：
+
+1. `preprocessed.jpg`：模型真实收到的图——尺寸、颜色、补边、内容是否正确？
+2. `result.jpg`：画出的框/分数——位置有没有偏、类别有没有错？
+3. `result.json`：框和类别的数值——和打分阈值、ROI 能否对上？
+4. `manifest.json`：样本归属（帧号、下标、时间）——是不是这一帧、这一个目标？
+
+空目录时依次查：编译特性、进程环境、运行控制、选择器、是否真有推理、采样额度、目录权限——**不要一开始就改模型**。
+
+## 7. 自测
+
+1. 三种诊断手段分别回答什么问题？`describe` 显示 `Passed` 能说明什么、不能说明什么？
+2. 为什么监控表上"模型执行 12ms"不能代表端到端延迟？
+3. 服务 `make test` 失败时，先看 `0.log` 还是 `0.server_log.log`？`server run failed` 是根因吗？
+4. 改了 `param.json` 重新跑了测试还是旧结果，按产物链至少列出三个要检查的点。
+
+<details><summary>参考答案</summary>
+
+1. 原始张量 debug 看模型输入/输出数字；存图 dump 看模型实际看到的图与画出的结果；describe 看过滤器放行/拒绝记录。`Passed` 只表示在已记录的过滤器状态里没找到 false，不能证明每个过滤器都执行过或调用了 describe。
+2. 端到端还包含等批、队列等待、上游解码、规则处理、输出编码等；监控只计 ImageProcess/ModelExec/ModelPost 分段。
+3. 先看 `0.server_log.log`（算法/服务端真实错误）；`server run failed` 往往是后果，要往前找第一个因果错误。
+4. 例如：图没重新生成（`param.json` 被展开进 TOML 后节点不读磁盘文件）、镜像/包没重新构建、测试 YAML 还指着旧镜像 tag。
+
+</details>

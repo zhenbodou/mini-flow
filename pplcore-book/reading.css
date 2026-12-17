@@ -1,14 +1,21 @@
-main {line-height:1.85; overflow-wrap:anywhere}
-.content main {max-width:860px}
+main {line-height:1.88; overflow-wrap:anywhere}
+.content main {max-width:880px}
 main h1, main h2 {line-height:1.45}
-main h2 {margin-top:2em}
+main h2 {margin-top:2.1em; padding-bottom:.2em; border-bottom:1px solid rgba(96,142,154,.22)}
+main h3 {margin-top:1.6em}
 main pre {line-height:1.55; overflow-x:auto}
 main pre code {font-size:.89em; overflow-wrap:normal}
 main table {display:block; overflow-x:auto; font-size:.94em; margin:1em 0}
 main table th,main table td {padding:.48em .8em;text-align:left}
 main img {width:100%;border-radius:12px}
+main blockquote {margin:1.1em 0; padding:.72em 1.05em; border-left:4px solid #0f8a7a; background:rgba(15,138,122,.075); border-radius:0 8px 8px 0; color:inherit}
+main blockquote p {margin:.36em 0}
+main blockquote:has(strong) {break-inside:avoid}
+main ol li, main ul li {margin:.22em 0}
 details.source,.lab {border:1px solid rgba(96,142,154,.44);border-radius:9px;padding:.6em 1em;margin:1em 0;background:rgba(55,144,144,.055)}
+details.source summary {font-weight:600}
 details summary {cursor:pointer;color:var(--links);font-weight:600}
+details.source pre {margin:.7em 0 .3em}
 .lab label {display:inline-block;margin-right:1em}
 .lab input,.lab button {accent-color:#137a70; font:inherit}
 .lab input[type=number] {width:3.5em}

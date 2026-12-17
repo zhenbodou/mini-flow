@@ -1,6 +1,13 @@
 # 整图入口为什么要新增 IMAGE
 
-把火焰测试图的两段配置放在一起读。先找 `connections`，再按其中的名字定位节点。图内 nodes 与顶层 nodes 都可能出现。遇到图内找不到的 preprocess，要向文件前面找。
+> **🎯 本章目标**  
+> 这一章回答全书第一个"看起来矛盾"的问题：  
+> **整图检测明明就是要看整张图，为什么还要先造一个叫 `IMAGE` 的假目标框？**  
+> 读完你会理解：`MainGraphPreprocess` 在每帧上做了什么；以及 `image_process.class_names` 和 `model_params.class_names` 为什么不是同一个东西。
+
+## 1. 先看两段真实测试图
+
+把火焰测试的两段配置放在一起读。先找 `connections`，再按里面的名字定位节点。图内 `[[graphs.nodes]]` 和顶层 `[[nodes]]` 都可能出现节点定义；遇到图内找不到的 `preprocess`，往文件前面找。
 
 <details class="source"><summary>读源码 · 异步测试的接线、跟踪和资源</summary>
 
@@ -103,15 +110,33 @@ nms_thresh={ fire= 0.3 }
 
 </details>
 
+先画出两张图，直观对比：
 
 ```text
 异步测试   ImageSource → MainGraphPreprocess → ImageProcess → AsyncInference → IoUTracker
 同步测试   ImageSource → MainGraphPreprocess → SyncInference
 ```
 
-这里的 ImageSource 来自测试辅助模块。它把样例图片准备成可供图处理的输入。真实部署可能从服务或解码器接入，别把测试数据源当成必选节点。
+这里的 `ImageSource` 来自测试辅助模块，它把样例图片准备成可供图处理的输入。真实部署的入口通常是服务或解码器（比如 `GliderServer` / `FrameConverterV2`），**别把测试数据源当成必选节点**。
 
-## 跟进 MainGraphPreprocess::exec
+## 2. 先理解节点选目标的规则：一切都要先有"目标"
+
+回忆一下 `SyncInference` 和 `ImageProcess` 共同的工作方式：
+
+1. 打开帧，看 `frame.items` 里有哪些目标；
+2. 用 `class_names` 按 `item.category` 筛选；
+3. 对选中的每个目标，用它的 `rect` 从原图上裁图；
+4. 送进模型。
+
+也就是说——**节点不是"凭空拿整张图去推"的，它是"拿已存在的目标框去推"的。**
+
+而刚进入图的帧，`frame.items` 是**空的**（入口只填了原图像素）。没有目标，就选不出东西，模型一次也不会跑。
+
+所以需要一个"代表整张图的目标"：类别就叫 `IMAGE`，框就是 `(0, 0, 宽, 高)`。这样整图检测只要在 `image_process.class_names` 里选 `IMAGE`，就能和其他"裁一个人脸去分类"的节点复用同一套选目标/裁剪/推理流程。
+
+这就是 `MainGraphPreprocess` 的职责之一。
+
+## 3. 跟进 `MainGraphPreprocess::exec`
 
 <details class="source"><summary>读源码 · 跳过标记与帧访问</summary>
 
@@ -146,6 +171,16 @@ async fn exec(&mut self) -> Result<()> {
                 if image.blob.device_ptr() == 0 {
                     debug!("we get in the copy to device in graph preprocess");
                     let new_blob = if let Some(cuda_node) = &self.cuda_memory_node {
+                        let img_tensor = image.blob.as_mpp_ref();
+                        let dst = copy_tensor_into(&img_tensor, *cuda_node);
+                        Some(BlobProxy::from_mpp(dst))
+                    } else {
+                        None
+                    };
+                    if let Some(new_blob) = new_blob {
+                        image.blob = new_blob;
+                    }
+                }
 ```
 
 </details>
@@ -193,21 +228,76 @@ async fn exec(&mut self) -> Result<()> {
     };
     frame.add_item("IMAGE".to_string(), image_rect);
 }
-// {
 ```
 
 </details>
 
+按执行顺序拆成 4 步：
 
-1. 从 inp 收信。如果 skipped 为真，直接把原信发到 out 并返回。该次调用不会在这里新建 IMAGE。
-2. 对正常信封，unpack 取得共享帧。需要格式转换的分支会准备目标内存，把结果重新写入 original_image。这个键不保证永远指向解码器最初那块字节。
-3. 读取当前图宽高，生成左上角 (0,0)、右下角 (W,H)、score 为 1 的矩形，调用 add_item 增加 IMAGE。
-4. 下游只要按类别选目标就行。整图检测选择 IMAGE，属性模型可以选择 person，不必为整图额外设计一套取图协议。
+1. **从 `inp` 收一封信。** 如果 `skipped == true`，直接把原信发到 `out` 并返回。走这个分支时**不会**创建 `IMAGE`（下游节点也会继续原样转发）。
+2. **取共享帧。** `unpack()` 拿出 `ArcFrameResult`，拿写锁修改。
+   - 某些平台（如 CUDA）如果原图还在主机内存（`device_ptr() == 0`），这里会先把它拷到设备内存；
+   - 如果节点配置了 `pixel_format` 且与当前不同，会把图转换到目标颜色/格式，结果写回 `images["original_image"]`。**所以 `original_image` 这个键不保证永远指向解码器最初那块字节。**（走的是上方第 153 行那段 mem_pool + memory_copy 逻辑。）
+3. **造整图框。** 读取当前图宽高 `(image_w, image_h)`，生成矩形 `(0, 0, W, H, score=1.0)`，然后 `frame.add_item("IMAGE", image_rect)`。
+   - `add_item` 会分配一个新的 `item_id`（源码不保证就是 0，本书示例假设是 10）。
+   - 同时还会按原图宽高生成 `normed_rect`（覆盖整个 0～1 范围）。
+4. **交给下游。** 下游只要按类别选目标就行：整图检测选 `IMAGE`，属性模型选 `person`。不需要为"整图"额外设计一套取图协议。
 
-## 一个看起来矛盾的配置
+> **💡 一句话记住：**  
+> **`IMAGE` 是一个普通的 ItemResult，只不过它的类别叫 IMAGE、框恰好覆盖整张图。它让整图检测能复用"选目标 → 裁图 → 推理"的统一流程。**
 
-火焰测试的 image_process.class_names 写 IMAGE，model_params.class_names 写 fire。前者回答「从已有目标里裁谁」，后者回答「这个模型能识别什么」。若把前者也改成 fire，刚进来的空白结果只有 IMAGE，候选列表就会空，SyncInference 很可能原样转发而不执行模型。
+## 4. 一个"看起来矛盾"的配置
 
-再看异步测试，第 218～219 行附近的 tracker 只处理 person，而配置里的检测类别为 fire。这条测试可以学习节点接线，不能据此断言火焰被赋了跟踪 ID。看见测试通过时还要问它到底验证了什么。
+再看火焰同步测试的配置，有两个 `class_names`：
 
-**纸笔检查**：1920×1080 图片进入该分支后，新增的 IMAGE 宽高是多少？仍是 1920×1080。1280×768 是后续 CropResize 的模型输入目标，二者可以同时存在。
+```text
+image_process.class_names = ["IMAGE"]   → 从已有目标里裁谁？
+model_params.class_names  = ["fire"]    → 这个模型能识别什么类别？
+```
+
+它们回答的是**两个完全不同的问题**：
+
+- 前者是"**输入端**挑哪些已有目标来裁图"；
+- 后者是"**输出端**这个模型认识哪些类别"（用于后处理类别名、阈值表等）。
+
+如果把 `image_process.class_names` 也改成 `["fire"]` 会怎样？刚进来的帧里只有 `IMAGE` 这个目标，没有一个叫 `fire` 的目标，所以候选列表是空的。`SyncInference` 看到 `items.is_empty()` 就会把帧原样转发，**模型根本不会执行**。这时你无论怎么调 `score_thresh` 都不会有结果——因为根本没有推理发生。
+
+> **⚠️ 小白避坑：** 调试"模型好像没跑"时，先看节点是不是选不到输入目标（`image_process.class_names` 和现有 `items` 的类别对不上、或者目标被 `filtered_nodes` 屏蔽了），再看模型阈值。
+
+## 5. 测试图里的一个"不一致"
+
+异步测试中，`tracker`（跟踪器）配置：
+
+```toml
+process_class_names = [ "person" ]
+```
+
+而检测模型输出类别是 `["fire"]`。这意味着这条测试里的火焰框**不会被跟踪**——跟踪器只处理 `person`。
+
+这并不影响测试"节点接线是否正确"，但**不要根据测试通过就断言"火焰被赋了 track_id"**。看见测试通过时，还要问一句：它到底验证了什么？
+
+## 6. 纸笔检查
+
+一张 1920×1080 的图进入 `MainGraphPreprocess` 后：
+
+| 东西 | 尺寸/内容 | 说明 |
+|---|---|---|
+| `images["original_image"]` | 仍是 1920×1080（可能换了内存/颜色格式） | 这是原图本身 |
+| 新增的 `IMAGE` 目标 | 框 `(0,0,1920,1080)`，score=1.0 | 这是一个普通的 ItemResult |
+| 后面 `CropResize` 的模型输入 | 1280×768 | 是**下一步**才产生的，和原图尺寸可以同时存在 |
+
+## 7. 自测
+
+1. 为什么整图检测需要先有一个 `IMAGE` 目标？如果去掉它，`SyncInference` 会怎样？
+2. `MainGraphPreprocess` 收到 `skipped=true` 的帧时会加 `IMAGE` 吗？为什么？
+3. 火焰同步测试里，`image_process.class_names` 和 `model_params.class_names` 分别填什么？如果把前一个改成 `["fire"]` 会发生什么？
+4. `IMAGE` 的 `item_id` 一定是 0 吗？
+
+<details><summary>参考答案</summary>
+
+1. 因为 `SyncInference` 按 `class_names` 从 `frame.items` 里选已有目标再裁剪；没有 `IMAGE` 就选不到任何目标，帧会被原样转发，模型不执行。
+2. 不会。`skipped` 分支直接转发原信并返回，在创建 `IMAGE` 之前就返回了。
+3. 分别是 `["IMAGE"]` 和 `["fire"]`。若把前一个改成 `["fire"]`，刚进入的帧只有 `IMAGE` 目标，选不出候选 → 空列表 → 原样转发，模型不执行。
+4. 不一定。`add_item` 分配全局递增的 `item_id`，具体值取决于前面已有多少目标；示例中取 10 只是为了讲解。
+
+</details>

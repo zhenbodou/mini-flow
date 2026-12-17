@@ -1,6 +1,24 @@
 # 火焰检测，一行模型输出怎样变成框
 
-现在回到第一条主线，专看同步测试的 host、有 anchor、filter_mode=false 路径。异步测试把 postprocess_device 写成 cuda，会进入另一条实现。先别把 GPU 分支和下面这套 CPU 步骤混在一起。
+> **🎯 本章目标**  
+> 这是"模型后处理"最长、也最核心的一章。读完你要能回答：  
+> 1. 检测模型的输出表为什么有 20460 行？**锚点（anchor）**到底是什么？  
+> 2. 一行数字 `[0.82, -4, 3, 6, 9]` 怎样变成原图上的框 `(150,150,300,300)`？  
+> 3. Sigmoid/Softmax、阈值、`offset_norm`、`offset_reverse` 各自影响什么？  
+> 4. NMS 怎么给重叠框去重？为什么调高 NMS 阈值反而会留下更多框？  
+> 5. 不同模型的输出列号为什么不能混用？
+
+![从一行数字到原图上的框](decode.svg)
+
+## 1. 先把范围缩小：看哪一条实现
+
+本章专看火焰同步测试的路径：
+
+- 后处理在 **host（CPU）** 上算（配置里有 `postprocess_device = "host"`）；
+- 模型输出用**锚点文件**（`anchor_file_infos` 非空）；
+- `filter_mode = false`（模型已经把所有候选位置都输出了，不需要用末尾两列反查位置）。
+
+异步测试里如果把 `postprocess_device` 写成 `cuda`，会进入另一条实现。**先别把 GPU 分支和下面这套 CPU 步骤混在一起。**
 
 <details class="source"><summary>读源码 · 同步测试中的模型契约</summary>
 
@@ -117,8 +135,9 @@ filter_mode = false
 
 </details>
 
+## 2. 一、从 `model_type` 跳到真正的解码器
 
-## 一、从模型类型跳到真正的解码器
+`param.json` 里写的是 `model_type = "DetectorAnchorBase"`。打开它的注册：
 
 <details class="source"><summary>读源码 · 用 anchor_file_infos 分派</summary>
 
@@ -161,12 +180,23 @@ register!(DetectorAnchorBase => FillerRegistry);
 
 </details>
 
+**`DetectorAnchorBase` 是个"路由器"**：它自己不解析数字，只看 `anchor_file_infos` 数组是否非空：
 
-DetectorAnchorBase 检查 anchor_file_infos 数组是否非空。有内容时取 DetectorAnchorBaseWithAnchorFile，否则取 WithoutAnchorFile。注意两条分支的日志文字在这份源码里相同，实际构造器键不同。不要只看日志猜走了哪条路。若字段缺失或格式错误，还要检查访问该配置时是否已失败。
+- 有锚点文件 → 取 `DetectorAnchorBaseWithAnchorFile`；
+- 没有 → 取 `DetectorAnchorBaseWithoutAnchorFile`（见 [layouts.md](layouts.md)）。
 
-## 二、20,460 从哪里来
+> **⚠️ 源码里的小坑：** 两条分支打印的日志文字在 0.6.65 里**是同一句**（else 分支也写了 `WithAnchorFile`）。不要只看日志猜走了哪条路，要看配置里有没有非空的 `anchor_file_infos`。
 
-Anchor 是事先准备的参考位置或框。可以先把它看成一张有行号的底表。网络针对各位置吐出分数和坐标修正量，解码器需要知道某一行对应底表里的哪一行。测试的 P3 到 P7 每个位置一种 anchor。
+## 3. 二、20,460 从哪里来：锚点是什么
+
+先别怕"锚点"这个词。可以这样想：
+
+> **🏭 打个比方：**  
+> 假设你给画面盖上一层密集的"网点"，每个网点上提前放好一个参考框（anchor）。  
+> 模型看到这个网点附近像不像目标、像的话框要往四周挪多少，然后输出"分数 + 四个修正量"。  
+> 解码器把**参考框 + 修正量**相加，就得到了模型图上真正的框。
+
+火焰模型的 5 个特征层：
 
 | 层 | 宽 × 高 | 位置数 |
 |---|---|---:|
@@ -175,9 +205,18 @@ Anchor 是事先准备的参考位置或框。可以先把它看成一张有行�
 | P5 | 40 × 24 | 960 |
 | P6 | 20 × 12 | 240 |
 | P7 | 10 × 6 | 60 |
-| 合计 | | 20,460 |
+| **合计** | | **20,460** |
 
-这是候选位置数。它不能告诉你有多少处着火。`output_infos` 把 tensor_name 对到对应的锚点配置，又用 output_mapping_table 指定每个属性在一行中的列号。张量名、行顺序、列语义任何一个错位，都可能导致结果异常。
+每个位置一个锚点，所以 `anchor_num = 20460`。**这是"候选位置数"，不是"有多少处着火"。** 20,460 行里绝大多数分数都很低，会先被分数阈值筛掉。
+
+`output_infos` 负责把两样东西对起来：
+
+- `tensor_name` → 这个输出张量对应哪个锚点文件（`anchor_config`）；
+- `output_mapping_table` → 每一列的业务含义（第 0 列是 `fire_score`，第 1～4 列是四个偏移）。
+
+**张量名、行顺序、列语义任何一个错位，结果都可能完全错掉。**
+
+### 行数检查和 filter_mode
 
 <details class="source"><summary>读源码 · 行数检查、分数粗筛和位置索引</summary>
 
@@ -238,20 +277,26 @@ for (row, anchor_array) in img_out_arr
 
 </details>
 
+读法：
 
-filter_mode=false 时，源码断言当前输出行数和对应的 anchor 行数一致，随后逐行配对。开启 filter_mode 的另一分支使用末尾两列提供的位置，减一后再按宽度计算索引。直接翻转布尔值无法替模型增加这两列。
+1. 把输出张量 reshape 成 `[rows, cols]` 的二维表。
+2. `filter_mode=false`：`active_rows = rows`；然后**断言输出行数等于锚点行数**，逐行与锚点配对。
+3. `filter_mode=true`：先扫描表，看末尾两列（`cols-2`、`cols-1`）给出的位置是否有效，只处理前面的有效行；并且用末尾两列反查锚点下标：`x = 列[cols-1]-1`、`y = 列[cols-2]-1`、`index = anchor.width * y + x`。**这个分支要求模型真的输出位置列，单纯把布尔值改成 true 是不会凭空多出两列的。**
+4. 粗筛：有多类分数时，只要**任意一列**分数 ≥ 对应阈值就保留这一行（后续再决定类别）；没有配置过滤信息则全部通过。
 
-## 三、先粗筛，再修正坐标
+## 4. 三、先粗筛，再修正坐标
 
-假设教学模型一行写成 `[0.82, -4, 3, 6, 9]`，第一列是 fire_score。只为演示，假设 offset_multiplier 为 1、无额外偏移非线性、参考行是 (104,97,194,191)。正式读取时要用真实 mapping 和 offset_norm。
+假设教学模型的一行写成 `[0.82, -4, 3, 6, 9]`（第 0 列 `fire_score`，后面四个修正），对应的锚点行是 `(104, 97, 194, 191)`。为了好算，假设 `offset_multiplier = 1`、没有额外的 `offset_norm` 非线性。正式读取时要用真实 mapping 和 `offset_norm`。
 
 ```text
 分数      0.82 ≥ 0.5，进入候选
-左上角    (104 - 4, 97 + 3)   = (100,100)
-右下角    (194 + 6, 191 + 9)  = (200,200)
-模型框    (100,100,200,200)
-原图框    若原图到模型图只有 2/3 缩放，则乘 1.5 得 (150,150,300,300)
+左上角    (104 + (-4), 97 + 3) = (100, 100)
+右下角    (194 + 6, 191 + 9)   = (200, 200)
+模型框    (100, 100, 200, 200)
+原图框    若模型图相对原图缩放了 2/3，则乘 1.5 → (150, 150, 300, 300)
 ```
+
+### 源码里的偏移处理
 
 <details class="source"><summary>读源码 · 逆矩阵与阈值所在的数值域</summary>
 
@@ -289,6 +334,7 @@ for (output_name, out_tensor) in result_view {
                 Some(ScoreNorm::Sigmoid) => f32::MIN,
                 Some(ScoreNorm::Softmax) => unimplemented!(),
                 _ => 0.,
+            },
 ```
 
 </details>
@@ -342,20 +388,43 @@ let mut push_rect = |score, key| {
     ]));
     // boundary_limit
     let rect = boundary_limit(&rect, img_rect);
-
-    if !rect_valid(&rect) {
-        warn!("reject a bad rect({:?}) for category: {key}", rect);
-        return;
 ```
 
 </details>
 
+逐个解释：
+
+| 步骤 | 源码里的东西 | 白话说 |
+|---|---|---|
+| 1. 乘倍率 | `row[rect_offset] * offset_multiplier` | 有些模型输出的是归一化偏移，要乘一个系数换算成像素 |
+| 2. 偏移归一化 | `offset_norm`: `RELU` / `SMART_RELU` | `RELU` 把负偏移截成 0；`SMART_RELU` 对左上角取 **min(0, x)**（只允许向左上扩），右下角取 max(0, x)（只允许向右下扩），对应源码里的 `minus_relu` / `relu` |
+| 3. 反向 | `offset_reverse` | 如果模型学的是"锚点减偏移"，把 x1、x2 的符号翻回来 |
+| 4. 加参考框 | `offset + anchor_array` | 锚点行本身是 `(x1,y1,x2,y2)`，四列逐一相加 |
+| 5. 算逆矩阵 | `mat.invert()` | `mat` 是"原图 → 模型图"；框在模型图上，要乘它的逆矩阵回原图 |
+| 6. 反变换 | `mat.apply_rect(...)` | 对四个角做坐标变换（注意框的变换不能简单只变左上右下，实现里会处理方向） |
+| 7. 裁剪边界 | `boundary_limit(&rect, img_rect)` | 把框限制在原图范围内，防止出界 |
+| 8. 合法性检查 | `rect_valid(&rect)` | 宽高无效/NaN 的框会被拒绝并打 warn |
+
+### 分数归一化：别对概率再做 Sigmoid
+
+这个例子的 `score_norm = "NONE"`，意思是模型输出已经是分数，直接用。
+
+如果 `score_norm = "Sigmoid"`：
+
+- 模型原始输出可能是 **logit**（还没压到 0～1 的数）；
+- 0.8 的概率大约对应 `ln(0.8/0.2) ≈ 1.386` 的 logit；
+- 所以代码先用 `rev_sigmoid(阈值)` 把 0.5 反变换到 logit 空间，再和原始行比较（避免每行都先做 sigmoid 再比）；
+- 生成最终分数时再 `sigmoid(row[score_offset])` 变回概率。
+
+**不要对已经是概率的值再套一遍 Sigmoid**（0.8 会变成 0.69）。另外，这个 host 分支里遇到 `Softmax` 阈值直接 `unimplemented!()`——枚举里有这个名字，不代表每条路径都实现了它。
+
+### 多类别：先粗筛，再选最大
+
 <details class="source"><summary>读源码 · 多类别时选择最终类别</summary>
 
-**S · pplcore-std 0.6.65**　`src/models/detector/detector_with_anchor_file.rs` 第 330～365 行
+**S · pplcore-std 0.6.65**　`src/models/detector/detector_with_anchor_file.rs` 第 330～393 行
 
 ```rust,ignore
-// debug!("rect score: {:?}", row[[score_offsets[0]]]);
 match &anchor.score_norm {
     Some(ScoreNorm::Sigmoid) => {
         if score_offsets.len() == 1 {
@@ -370,7 +439,7 @@ match &anchor.score_norm {
                 .collect::<Vec<_>>();
             let scores = Array1::from_shape_vec(scores.len(), scores).unwrap();
             let index = ndarray_stats::QuantileExt::argmax(&scores).unwrap();
-            push_rect(scores[index], anchor.class_names_enum[index].to_owned());
+            push_rect(scores[index], anchor.class_names_enum[index].to_owned())
         }
     }
     // sigmoid calculated, get argmax only
@@ -388,25 +457,43 @@ match &anchor.score_norm {
         push_rect(
             max_score,
             anchor.class_names_enum[max_score_index].to_owned(),
-        );
+        )
     }
 }
 ```
 
 </details>
 
+多类检测要区分两件事：
 
-这个例子的 score_norm 为 NONE。若选择 Sigmoid，模型原始输出可能是 logit，即还没压到 0～1 的数。0.8 的概率约等于 1.386 的 logit。实现会把阈值反变换到同一尺度再比较，并在生成分数时做相应转换。不要对已经是概率的值再套一遍 Sigmoid。这个 host 分支处理 Softmax 阈值的位置还有 unimplemented!，枚举里存在该名字不代表每条分支都实现了它。
+1. **粗筛**：`filter_infos.iter().any(|v| ...)` —— 这一行里**任意一个**类别分数过阈就留下；
+2. **定类别**：取这一行里**分数最大**的那个类别（`argmax`）作为最终类别。
 
-多类别时还要区分「本行有任何一列过门槛」和「最后分数最大的类别是哪一个」。这里先用 any 粗筛，再取最大分数。若各类别门槛不同，不能想当然地认为两步是同一个判断。
+如果每一类的阈值不同，"任意一类过阈"和"最大那一类过阈"不是同一个条件。例如两个类阈值分别是 `{A:0.5, B:0.9}`，一行分数 `(0.6, 0.3)` 会通过粗筛（A 过了），`argmax` 也是 A；但如果一行 `(0.6, 0.85)`，B 是 argmax，但 B 没过自己的 0.9 门槛——最终类别是否合理要看实现和阈值配置，排查时别只看最大分数。
 
-## 四、同一团火周围有三个框怎么办
+## 5. 四、同一团火周围有三个框怎么办：NMS
 
-NMS 是非极大值抑制。先按分数从高到低看框，再压掉与高分框过于重叠的低分框。IoU 是交集面积除以并集面积。两个面积为 100 的框，交集 80，并集为 100+100−80=120，IoU 约 0.667。
+**NMS = Non-Maximum Suppression，非极大值抑制。** 模型常常在同一个目标周围给出多个重叠的框，NMS 负责只留最靠谱的那个。
+
+先认识 **IoU（交并比）**：
+
+```text
+IoU = 两个框的交集面积 ÷ 两个框的并集面积
+```
+
+两个面积都是 100 的框，交集是 80，并集是 `100 + 100 - 80 = 120`，所以 `IoU = 80 / 120 ≈ 0.667`。完全不相交是 0，完全重合是 1。
 
 ![同一处的两个框与远处的另一个框](nms.svg)
 
-A 分数 0.92，B 分数 0.81，C 分数 0.70。若三者同类、A 与 B 的 IoU 为 0.667、C 在远处，门槛为 0.3，那么先留 A，压掉 B，再留 C。把 NMS 门槛改为 0.8，反而会多留一个 B。调高分数门槛和调高 NMS 门槛的直觉正好不同。
+举三个同类的框：A 分数 0.92，B 分数 0.81，C 分数 0.70；A 与 B 的 IoU = 0.667，C 离得远（IoU 为 0）。`nms_thresh = 0.3`：
+
+1. 按分数从高到低排序：A (0.92)、B (0.81)、C (0.70)。
+2. 先保留 A；B 和 A 的 IoU 0.667 ≥ 0.3 → **压制 B**；C 与 A 的 IoU 0 < 0.3 → **保留 C**。
+3. 结果：留下 **A 和 C**。
+
+**反直觉的地方**：把 `nms_thresh` 从 0.3 调到 0.8，要求更"重叠"才压制，结果反而会**多留下一个 B**。所以"调高 NMS 阈值"通常让框变多，不是变少。
+
+### NMS 源码
 
 <details class="source"><summary>读源码 · 排序与大于等于比较</summary>
 
@@ -500,6 +587,14 @@ pub fn cpu_nms(
 
 </details>
 
+`cpu_nms` 有三种配置：
+
+- `Single(thresh)`：所有框一起做 NMS（**不区分类别**，注意这一点！）；
+- `Multi(map)`：按阈值字典里的类别名挑出对应索引，每个类别分别做 NMS。**字典里漏写的类别不会被处理、也不会保留**，因为循环只遍历 `thresh_map` 的键；
+- `None`：不做任何抑制，所有框都保留。
+
+### 写回帧
+
 <details class="source"><summary>读源码 · 回写原图框、归一化框和可选关联</summary>
 
 **S · pplcore-std 0.6.65**　`src/models/detector/detector_with_anchor_file.rs` 第 376～398 行
@@ -532,7 +627,40 @@ debug!("postprocess end {:?}", target.frame_id);
 
 </details>
 
+- `add_normed_item(category, rect, normed_rect)` 会分配新的 `item_id` 并写入 `frame.items`。`normed_rect` 是用原图宽高做的归一化（`Rect::to_norm`）。
+- 开 `PPLCORE_STD_DESCRIBE` 时，会把检测信息写进该目标的 `describe`。
+- 若 `params.bind_item` 为真，会把 `(新目标 ID, 来源目标 ID bind_id)` 压进 `frame.binds`（用于记录"这个框是从哪个目标裁图检测出来的"）。
+- 最后返回 `1` 作为输出偏移：因为这里每个来源目标对应的是"一帧的完整输出维度"（已带 batch 维），不是平铺的每图多行。这个返回值和默认 `fill` 的 `data_span` 机制配合（见 [filler.md](filler.md)）。
 
-cpu_nms 的 Single 分支对整个列表一起做，Multi 分支按阈值字典的键挑出对应类别，None 分支保留全部索引。Multi 里漏写某类时要特别小心，循环只遍历字典已有的键。最后 add_normed_item 同时保存实际坐标与按原图宽高归一化的坐标。bind_item 开启时还会保存与来源目标的关系。
+## 6. 火与杂物：列号不能混用
 
-**读完自测**：把 score_thresh 从 0.5 改成 0.9，例中 0.82 的框在哪消失？粗筛时。此时把报警阈值改成 0.1 也无法救回它。
+再看城管仓杂物卡（后面 [city.md](city.md) 会详细讲）的 `output_infos` 第一层：
+
+| 列号 | 火焰测试第一层 | 杂物卡第一层 |
+|---:|---|---|
+| 0 | `fire_score` | `urban_building_garbage_score` |
+| 1 | `x1_offset` | `urban_sundry_score` |
+| 2 | `y1_offset` | `x1_offset` |
+| 3 | `x2_offset` | `y1_offset` |
+| 4 | `y2_offset` | `x2_offset` |
+| 5 | 这张表无此列 | `y2_offset` |
+
+如果把火焰的映射表直接套在杂物模型上：杂物分数会被当成 `x1` 的位移，**程序不一定崩，但框会全错**。所以每个模型的 `output_mapping_table` 必须按那张表自己的列顺序核对。
+
+## 7. 自测
+
+1. 20,460 是"有多少处着火"吗？它和 5 个特征层是什么关系？
+2. 一行分数 0.82、锚点 `(104,97,194,191)`、偏移 `(-4,3,6,9)`，模型图框是多少？若模型图缩放 2/3，原图框是多少？
+3. `score_norm = "Sigmoid"` 时，为什么比较阈值前要做 `rev_sigmoid`？对概率再做一次 Sigmoid 会怎样？
+4. 三个同类框 A(0.92)、B(0.81)、C(0.70)，A/B IoU=0.667、C 很远。`nms_thresh=0.3` 留谁？改成 0.8 呢？
+5. `nms_thresh` 配成 `Multi` 时，漏写了某个类别会发生什么？
+
+<details><summary>参考答案</summary>
+
+1. 不是；20,460 是 P3(160×96=15360)+P4(3840)+P5(960)+P6(240)+P7(60) 五个特征层的候选位置（锚点）总数。每行是一个位置，不代表有目标。
+2. 模型框 `(100,100,200,200)`；逆矩阵缩放 1.5 后原图框 `(150,150,300,300)`。
+3. 因为模型原始输出是 logit，阈值需要反向变换到 logit 空间再比较，省去每行先 sigmoid；对已经是概率的值再做 Sigmoid 会改变数值（0.8→~0.69），导致阈值判断错误。
+4. 0.3 时留 A、C（B 与 A 的 IoU 0.667≥0.3 被压制）；改成 0.8 时 B 不被压制，留下 A、B、C 三个（调高 NMS 阈值反而更多框）。
+5. Multi 分支只遍历 `thresh_map` 里出现的键；字典里没有的类别不会被单独做 NMS，对应的框不会出现在结果里（也不会和别的类别一起比）。
+
+</details>

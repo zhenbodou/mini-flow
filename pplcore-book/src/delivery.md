@@ -1,32 +1,50 @@
 # 从卡片需求到能验证的工程变更
 
-用一个具体任务练习：杂物检测图上已有明确目标，但产品希望减少小块杂物误报。先确认要改变的是实际最小面积、合并前的碎片、持续时间还是模型分数。四者对应不同代码，改错层会影响共享模型的其他卡。
+> **🎯 本章目标**  
+> 用一个具体任务练习"工程师怎么改算法仓"：杂物检测图上已有明确目标，但产品希望**减少小块杂物误报**。读完你要能：  
+> 1. 先把需求定位到正确的层（模型？配置？过滤器？节点？）；  
+> 2. 用正确的文件串起证据，只读核对而不乱改；  
+> 3. 针对不同改动类型（阈值/模型/过滤器/打包）做对应验证；  
+> 4. 知道为什么"改了源文件"不等于"线上生效"。
 
-## 第一步，先给需求定位
+## 1. 第一步：先给需求定位
 
-| 观察到的事实 | 首先检查 | 可能的修改范围 |
+"减少小块杂物误报"可能对应好几种完全不同的改法。先问清楚，再决定改哪里：
+
+| 你观察到的事实 | 首先检查什么 | 可能的修改范围 |
 |---|---|---|
-| 原始输入就缺目标区域 | 上游裁剪、颜色、几何、图节点选择 | 预处理配置或已有 ImageOp |
-| 输出列与模型不对应 | tensor_name、offset、类别顺序和 anchor | 模型参数、专用 Filler |
-| 目标已在 frame.items，仅不满足某卡规则 | 事件映射、默认规则、实际动态参数 | 现有公共过滤器或业务配置 |
-| 需要跨帧历史且现有规则不够 | 状态归属、复位和失效轨迹 | 业务有状态 filter，必要时才设计图节点 |
+| 原始输入就缺目标区域 | 上游裁剪、颜色、几何、图节点选择 | 前处理配置或已有 `ImageOp` |
+| 输出列与模型不对应（框乱/分数错位） | `tensor_name`、`offset`、类别顺序和锚点 | 模型参数、专用 Filler |
+| 目标已在 `frame.items`，只是不满足某卡规则 | 事件映射、默认规则、实际动态参数 | 现有公共过滤器或业务配置 |
+| 需要跨帧历史且现有规则不够 | 状态归属、复位、失效轨迹 | 业务有状态 filter，必要时才设计图节点 |
 | 需要一条独立输入输出边、并发或资源生命周期 | 图的端口、资源、数据类型、刷新条件 | 自定义节点及图生成器 |
 
-已有能力先复用。一个业务例外不宜悄悄改变全部 DetectorAnchorBase 的行为。确实需要不同输出协议时，用明确的新注册键，让旧模型继续走自己的路径。
+把"减少小块误报"拆开看：
 
-## 第二步，用正确的文件串起证据
+| 可能原因 | 改哪里 | 影响范围 |
+|---|---|---|
+| 碎片在合并前被单块面积门槛过滤 | `rect_size_filter` 的参数 / 规则 `target_min` | 只影响这张卡使用该规则的任务 |
+| 小块和大块合并后仍然被当成独立碎片上报 | `[megcity]combination_filter` 的 `gap`/`iou` | 只影响这张卡的合并逻辑 |
+| 目标只闪一下就被上报 | 持续时间 `duration` / `window_percentage` | 时间窗口逻辑 |
+| 模型本身给小块高分 | 模型侧 `score_thresh` / 报警 `threshold` | 模型侧会影响**共享这个模型的所有卡** |
+
+> **⚠️ 重点：** 共享模型的其他卡也会受模型阈值影响。一个业务例外不宜悄悄改变全部 `DetectorAnchorBase` 的行为。确实需要不同输出协议时，**用明确的新注册键**让旧模型继续走自己的路径（隔离原则，见 [skill.md](skill.md)）。
+
+## 2. 第二步：用正确的文件串起证据
 
 ```text
 specs/v4.0.1/t4/project.toml
-  ├─ definition → ppls/v4.0.1/city_image_with_video.graph.py
+  ├─ definition  → ppls/v4.0.1/city_image_with_video.graph.py
   ├─ models_path → models/t4/sundry/param.json 与实际模型、anchor
-  ├─ configs_path → configs/v4.0.1/t4/{image,video}/sundry.json
-  └─ path → ppls/v4.0.1/t4/city_video_all.toml
+  ├─ configs_path→ configs/v4.0.1/t4/{image,video}/sundry.json
+  └─ path        → ppls/v4.0.1/t4/city_video_all.toml
                       ↓
-         节点构造参数、connections、event_config_path
+          节点构造参数、connections、event_config_path
                       ↓
-         节点实现、过滤器实现、输入 schema、实际任务
+          节点实现、过滤器实现、输入 schema、实际任务
 ```
+
+### 2.1 事件是怎么被接进图的
 
 <details class="source"><summary>读源码 · 找不到配置会跳过，存在时如何接 AlertGraph</summary>
 
@@ -64,6 +82,14 @@ for event_name, event_config in event_config_dict.items():
 ```
 
 </details>
+
+这说明：
+
+- 每个事件需要 `stem_graph`（检测/跟踪前置子图）+ 报警 JSON 路径；
+- JSON 不存在或解析失败时事件会被**跳过**（打 error 日志继续），所以"配置里写了事件但图里没有"先查文件路径和 JSON 语法；
+- 报警节点的 `alert_kind` 等也是从这里生成的。
+
+### 2.2 改了 `param.json`，节点真的会重新读吗
 
 <details class="source"><summary>读源码 · 节点是否还会从磁盘读取 param.json</summary>
 
@@ -107,12 +133,18 @@ pub fn param_to_args(param: &mut Value, toml_args: &Args, base_path: PathBuf, sy
 
 </details>
 
+`param_json_to_args` 的行为：
 
-标准库的 param_json_to_args 在已有展开参数等条件下会直接返回原参数。同步路径可检查 params.model_params，拆分路径可检查 params.model_path。另一条路径再从 model_path 下读取 param.json。**改动 param.json 后已经生成的 TOML 可能仍含旧参数。** 先确认当前版本具体走哪条分支，再决定需要重新生成什么。
+- 如果图里已经展开了 `params.model_params`（同步路径）或 `params.model_path`（拆分路径），**直接返回原参数，不再去读磁盘上的 `param.json`**；
+- 否则才从 `model_path` 目录读 `param.json` 并展开。
 
-## 第三步，学会只读核对
+> **⚠️ 结论：** 改完源 `param.json` 后，**已经生成的 TOML 里可能还是旧参数**。要先确认当前版本具体走哪条分支，再决定要重新生成什么（通常是重新运行 graph 生成器 / `make pack`）。
 
-下面的命令在本机对应目录运行，使用 Python 3.11 以上的 tomllib。它不会启动推理或重新打包。生成图第 7 行等位置还有 `{{ MAX_QUOTA }}` 这样的裸占位符。直接拿 tomllib 解析会报错，所以示例只在内存中临时将它们当成字符串来查看拓扑。没有为运行时选择任何参数，也不把这次解析当作部署校验。
+## 3. 第三步：学会只读核对
+
+下面的命令在本机对应目录运行，使用 Python 3.11 以上自带的 `tomllib`，**不会启动推理或重新打包**。
+
+> 生成图里还有 `{{ MAX_QUOTA }}` 这样的裸占位符，直接拿 `tomllib` 解析会报错。示例只在内存中临时把它们当成字符串来查看拓扑；没有为运行时选择任何参数，也不把这次解析当作部署校验。
 
 ```bash
 cd /data/algorithm_warehouse/megflow-city-std
@@ -138,14 +170,40 @@ print([f["process_name"] for f in alarm["filters"]])
 PY
 ```
 
-输出中应能分别看到 sundry_alert、sundry_track、sundry_det_reorder 和两个同名顶层检测器的关联信息。若仓库已更新，先根据新的 project.toml 调整定位。
+这段脚本逐行在做什么：
 
-## 第四步，按改动类型验证
+1. 读 `project.toml`，取得 `city_image_with_video_all` 流水线的 `definition`（生成器）和 `path`（生成图）；
+2. 读生成图文本，用正则把**独占一行的 `{{ 变量 }}`** 替换成带引号的字符串（只为了能解析拓扑，不改变文件）；
+3. 用 `tomllib` 解析，找到名为 `video` 的子图，打印其中名字以 `sundry` 开头的节点名和类型；
+4. 打印顶层 `sundry_det_sync_inf` 的 `related_nodes` 和 `score_thresh`；
+5. 读视频报警 JSON，打印根级 `filters` 的 `process_name` 列表。
 
-- **仅更新阈值**。对照实际消费键，核对默认值、schema、图片与视频分支、任务动态参数。用门槛下、等于门槛、门槛上三个样本。共有字段保持一致，时间字段只在需要的路径验证。
-- **替换模型**。记录文件哈希、来源和设备，核对框架、输入类型与布局、批量档位、输出名、数据含义、anchor 文件和顺序、归一化、NMS、关联关系，再核对最终生成图。文件同名不代表内容相同。
-- **新过滤器**。先做纯判断测试，接着查注册名、处理顺序、失败描述和重置。跨帧逻辑补充跳帧、重复帧、目标消失、多路与多 ROI。
-- **交付算法仓**。按目标平台的项目规格、repacker 和实际 Makefile 检查依赖库与编译步骤。当前城管 Makefile 拆分了编图、生成配置、打包等操作。正式交付还需按目标仓约定执行相应 pplpack 打包流程并核实产物标识、平台、流水线、支持卡与日志。包构建成功与设备推理验证是两件不同的事。
+输出中应能分别看到 `sundry_alert`、`sundry_track`、`sundry_det_reorder`，以及顶层检测器的关联信息和阈值。**如果仓库已更新，先根据新的 `project.toml` 调整定位，不要盲抄路径。**
+
+## 4. 第四步：按改动类型验证
+
+### 4.1 仅更新阈值
+
+- 对照**实际消费的键**（`SUNDRYSTACK` / `SUNDRYSTACK__URBAN_SUNDRY`），核对默认值、schema、图片与视频分支、任务动态参数；
+- 用**门槛下、恰好等于门槛、门槛上**三个样本验证；
+- 共有字段保持一致，时间字段只在需要的路径验证。
+
+### 4.2 替换模型
+
+- 记录文件哈希（`md5sum`）、来源和设备——**文件同名不代表内容相同**；
+- 核对框架（`model_framework`）、输入 dtype/布局/分辨率、批量档位、输出名、列含义（`output_mapping_table`）、anchor 文件和顺序、归一化选项、`nms_thresh`、`bind_relations`；
+- 核对最终生成的 TOML 里 `model_type`、`model_path`、`score_thresh`、`nms_thresh`、`bind_relations`；
+- **把阈值变化当成行为变化**，明确报告旧值和新值。
+
+### 4.3 新过滤器
+
+- 先做纯判断测试（构造 `AlarmRule` + `ItemResult` 夹具）；
+- 再查注册名、`mod.rs` 引入、处理顺序、失败描述（describe）、`reset/skip`；
+- 跨帧逻辑补充测试：跳帧、重复帧、目标消失、多路/多 ROI。
+
+### 4.4 交付算法仓（打包）
+
+按目标平台的规格、repacker 和实际 `Makefile` 检查依赖库与编译步骤。当前城管 Makefile 拆分了编图、生成配置、打包等操作：
 
 <details class="source"><summary>读源码 · 当前城管仓包装的编图和打包步骤</summary>
 
@@ -163,5 +221,40 @@ megcanal pack -p ${SPEC}/project.mmcv.toml
 
 </details>
 
+打包完成后记得走完整个交付链：
 
-本书的交付物是静态教程，未替换模型、改卡或打包发布算法仓。
+```text
+改源文件 → 重新生成图 → 重新打包镜像/包
+→ 更新 tests/pplinf.<平台>.yaml 里的镜像 tag
+→ 重新跑测试
+→ 检查退出码 0 且推理完成（frame/detected/alert 分开看）
+```
+
+**包构建成功**与**设备推理验证**是两件不同的事。
+
+> **说明：** 本书是静态教程，没有替换模型、改卡或打包发布算法仓；上面是方法练习和验证清单。
+
+## 5. 一个更安全的"只读分析"工作流
+
+当别人问"如果换这个模型会影响哪些地方"而**不要求你直接改**时：
+
+1. 把生成器输出到一个**临时路径**，和已提交的 TOML 做 diff，列出需要的变更（不要改工作区）；
+2. 检查 `param.json` 声明的每个文件是否存在、md5 是否匹配；
+3. 核对 anchor 数量/宽高/类型是否和输出匹配；
+4. 明确报告哪些改动是源码修改、哪些是生成产物、哪些步骤（打包/远程推理）**没有执行**。
+
+## 6. 自测
+
+1. "减少小块杂物误报"有哪几种不同的层可以实现？为什么改模型阈值要特别小心？
+2. 为什么改了 `models/t4/sundry/param.json` 后，节点还可能在用旧参数？源码依据是什么？
+3. 只读核对脚本为什么要把 `{{ 变量 }}` 替换成字符串？它算部署校验吗？
+4. 打包成功后还要做哪两件事才算闭环？为什么"服务启动成功"不等于成功？
+
+<details><summary>参考答案</summary>
+
+1. 可以在 `rect_size_filter`/规则 `target_min`（按卡规则）、`combination_filter` 的合并逻辑、持续时间窗口、模型解码 `score_thresh` 或报警 `threshold` 等不同层处理；改模型阈值会影响共享同一模型的所有卡，属于全局行为变化。
+2. `param_json_to_args` 在检测到图里 `params.model_params`（或拆分路径 `params.model_path`）已存在时会直接返回原参数，不再读磁盘 `param.json`；已生成的 TOML 不会自动更新，需要重新生成。
+3. 因为生成 TOML 里有 `{{ PORT }}`/`{{ WORKSPACE }}` 等占位符，不是合法 TOML；替换只为查看拓扑，没有做运行时渲染/参数选择，不算部署校验。
+4. 还要更新测试 YAML 的镜像 tag 并重新跑测试/推理验证，确认退出码 0 且推理完成，并分别核对 frame/detected/alert；服务启动成功不代表处理了帧或产出了正确结果。
+
+</details>
