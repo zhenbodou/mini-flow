@@ -1,0 +1,17 @@
+main {line-height:1.85; overflow-wrap:anywhere}
+.content main {max-width:860px}
+main h1, main h2 {line-height:1.45}
+main h2 {margin-top:2em}
+main pre {line-height:1.55; overflow-x:auto}
+main pre code {font-size:.89em; overflow-wrap:normal}
+main table {display:block; overflow-x:auto; font-size:.94em; margin:1em 0}
+main table th,main table td {padding:.48em .8em;text-align:left}
+main img {width:100%;border-radius:12px}
+details.source,.lab {border:1px solid rgba(96,142,154,.44);border-radius:9px;padding:.6em 1em;margin:1em 0;background:rgba(55,144,144,.055)}
+details summary {cursor:pointer;color:var(--links);font-weight:600}
+.lab label {display:inline-block;margin-right:1em}
+.lab input,.lab button {accent-color:#137a70; font:inherit}
+.lab input[type=number] {width:3.5em}
+.lab button {border:0; background:#11665d; color:white; border-radius:6px; padding:.2em .85em; cursor:pointer}
+.lab button:disabled {opacity:.48;cursor:default}
+@media print {details.source,.lab button {display:none} main table {overflow:visible}}

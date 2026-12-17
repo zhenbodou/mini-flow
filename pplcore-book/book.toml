@@ -1,0 +1,12 @@
+[book]
+title = "一帧图像的旅程 · PPLCore 标准库与算法仓开发"
+language = "zh-CN"
+src = "src"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["reading.css"]
+additional-js = ["lab.js"]
+[output.html.search]
+enable = true
