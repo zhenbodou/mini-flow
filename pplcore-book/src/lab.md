@@ -18,17 +18,17 @@
    - 第一批取走 A1 A2 A3 之后，**为什么 A 还不能发**？（窗口里 `offset = 3 < 5`）
    - 队列里 `self.num` 已经是 0，为什么队列里还留着 A、B？（划走 ≠ 推理完成）
 3. 把参数改成：A = 2，B = 3，容量 = 4。每次改参数都会从头开始。预测一下：第一批取走谁？能发哪一帧？B 什么时候能发？
-4. 再试 A = 5，B = 0（或把 B 改小），看末尾的 `flush` 怎么把不足一批的尾巴处理掉。
+4. 再试 A = 5，B = 0、容量 = 3，看末尾的 `flush` 怎么把不足一批的尾巴处理掉。
 
 <div id="batch-lab" class="lab">
-<label>帧 A 人数 <input id="people-a" type="number" min="1" max="12" value="5"></label>
-<label>帧 B 人数 <input id="people-b" type="number" min="1" max="12" value="1"></label>
+<label>帧 A 人数 <input id="people-a" type="number" min="0" max="12" value="5"></label>
+<label>帧 B 人数 <input id="people-b" type="number" min="0" max="12" value="1"></label>
 <label>批容量 <input id="capacity" type="number" min="1" max="8" value="3"></label>
 <p><button id="back">上一步</button> <button id="next">下一步</button> <button id="reset">从头开始</button></p>
 <div id="batch-log" aria-live="polite">构建后的网页会在这里显示批次和帧状态。</div>
 </div>
 
-每一步把一次成功的模型调用视作立即完成，再执行可行的 `pop`。页面只演示正人数的容器，末尾自动触发 flush。空帧、失败、超时调节与设备 padding 请回看对应章节。
+每一步把一次成功的模型调用视作立即完成，再执行可行的 `pop`。人数为零表示没有选中目标，按 SyncInference 的直接转发分支演示。A 有 5 人、B 有 0 人、容量为 3 时，B 会在 A 的尾批之前发出。末尾自动触发 flush。对照[重排练习](handoff.md)，想一想下游如何恢复次序。
 
 **想明白了吗？小测：** `batch_size = 3`、A 有 5 人、B 只有 1 人，模型一共推几次？A 在哪一刻才发出？
 

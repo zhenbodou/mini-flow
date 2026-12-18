@@ -72,7 +72,7 @@
 |---|---|
 | `CropResize` | `src/image_ops/crop_resize.rs:422` |
 | `CropResizeAlign` | `src/image_ops/crop_resize_align.rs:169` |
-| `CropResizeBatch` | `src/image_ops/crop_resize_batch.rs:345` |
+| `CropResizeBatch` | `src/image_ops/crop_resize_batch.rs:368` |
 | `CropResizeModel` | `src/image_ops/crop_resize_model.rs:193` |
 | `CropResizeModelBS` | `src/image_ops/crop_resize_model_bs.rs:387` |
 
@@ -100,7 +100,8 @@
 |---|---|---|
 | `pplcore_std::MainGraphPreprocess` | `src/nodes/graph_preprocess.rs:244` | 搬内存/转颜色 + 塞入整图 `IMAGE` 目标 |
 | `pplcore_std::SyncInference` | `src/nodes/sync_inference.rs:365` | 选目标 + 组批 + 前处理 + 推理 + 后处理一体 |
-| `pplcore_std::AsyncInference` | `src/nodes/async_inference.rs:279` | 只推理，吃已裁好的图片 |
+| `pplcore_std::SyncInferenceBatch` | `src/nodes/sync_inference_batch.rs` | [仅本地工作区，跨帧裁图与推理](batch-local.md) |
+| `pplcore_std::AsyncInference` | `src/nodes/async_inference.rs:279` | 接收已处理的图像，执行模型及回填 |
 | `pplcore_std::ImageProcess` | `src/nodes/image_process.rs:184` | 独立前处理节点 |
 | `pplcore_std::ImageProcessBatch` | `src/nodes/image_process_batch.rs:377` | 跨帧组批的前处理 |
 | `pplcore_std::IoUTracker` | `src/nodes/trackers/iou_tracker.rs:255` | IoU 跟踪 |

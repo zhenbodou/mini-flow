@@ -22,3 +22,10 @@ details.source pre {margin:.7em 0 .3em}
 .lab button {border:0; background:#11665d; color:white; border-radius:6px; padding:.2em .85em; cursor:pointer}
 .lab button:disabled {opacity:.48;cursor:default}
 @media print {details.source,.lab button {display:none} main table {overflow:visible}}
+
+.vision-demo { border: 1px solid #809399; padding: 1rem; border-radius: .6rem; margin: 1.5em 0; }
+.vision-demo svg { display: block; max-width: 420px; margin: auto; }
+.vision-demo label { display: inline-block; padding: .7rem; cursor: pointer; }
+.vision-demo input { accent-color: #168576; vertical-align: middle; }
+.vision-demo input[type=range] { width: min(42vw, 340px); }
+.vision-demo output { display: block; font-weight: bold; padding: 1rem; background: rgba(22,133,118,.12); }

@@ -1,7 +1,7 @@
 (() => {
   const el = id => document.getElementById(id);
   if (!el("batch-lab")) return;
-  const value = id => Math.max(1, Math.min(+el(id).max, Math.trunc(+el(id).value || 1)));
+  const value = id => Math.max(+el(id).min, Math.min(+el(id).max, Math.trunc(+el(id).value || 0)));
   let steps, cursor;
   function simulate(a, b, cap) {
     let queue = [], waiting = [], offset = 0, sent = [];
@@ -25,6 +25,11 @@
     }
     record("初始状态，等待 A");
     for (const [name, n] of [["A", a], ["B", b]]) {
+      if (n === 0) {
+        sent.push(name);
+        record("帧 " + name + " 无选中目标，直接转发，不进入组批队列");
+        continue;
+      }
       queue.push({name,n});
       for (let i = 1; i <= n; i++) waiting.push(name + i);
       record("push 帧 " + name + "，增加 " + n + " 个样本");
@@ -73,4 +78,37 @@
   }
   gate.oninput = inspect;
   inspect();
+})();
+
+(() => {
+  const byId = id => document.getElementById(id);
+  const shift = byId("shift-box");
+  if (shift) {
+    function drawOverlap() {
+      const x = Number(shift.value);
+      const area = Math.max(0, 100 - x) * 100;
+      const iou = area / (20000 - area);
+      for (const id of ["box-b", "b-caption"]) byId(id).setAttribute("x", 10 + x);
+      byId("iou-answer").textContent =
+        x + " px · 交集 " + area + " · IoU ≈ " + iou.toFixed(3) +
+        (iou > 0.3 ? " · 只留 A" : " · 保留 A 和 B");
+    }
+    shift.addEventListener("input", drawOverlap);
+    drawOverlap();
+  }
+  const votes = byId("vote-demo");
+  if (votes) {
+    function drawVotes() {
+      const bits = Array.from(votes.querySelectorAll("input"), box => Number(box.checked));
+      const count = bits.reduce((a, b) => a + b, 0);
+      const reasons = [];
+      if (!bits[3]) reasons.push("当前没有候选");
+      if (count < 2) reasons.push("不足两票");
+      if (!bits[0]) reasons.push("最早一格没有候选");
+      byId("vote-answer").textContent = bits.join("") + " · " + count + " 票 · " +
+        (reasons.join("，") || "通过窗口，继续检查冷却");
+    }
+    votes.addEventListener("change", drawVotes);
+    drawVotes();
+  }
 })();
