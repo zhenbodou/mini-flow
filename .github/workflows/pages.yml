@@ -1,0 +1,28 @@
+name: Publish mdBook
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - run: cargo install mdbook --version '=0.5.4' --locked
+      - run: mdbook build pplcore-book
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: pplcore-book/book
+      - id: deploy
+        uses: actions/deploy-pages@v4
