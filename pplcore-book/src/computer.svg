@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 346" font-family="sans-serif" font-size="18" text-anchor="middle" fill="#17354b">
+<rect width="660" height="346" fill="#f1f6fa" rx="14"/>
+<text x="330" y="31" font-weight="bold">同一台电脑 · 独立显卡示例</text>
+<rect x="18" y="48" width="259" height="211" rx="12" fill="#cbece6"/><rect x="383" y="48" width="259" height="211" rx="12" fill="#d9e5fc"/>
+<text x="148" y="78">主机端 Host</text><text x="512" y="78">设备端 Device</text>
+<g fill="white"><rect x="38" y="95" width="219" height="52" rx="8"/><rect x="403" y="95" width="219" height="52" rx="8"/><rect x="38" y="186" width="219" height="52" rx="8"/><rect x="403" y="186" width="219" height="52" rx="8"/></g>
+<text x="148" y="128">CPU 做计算</text><text x="512" y="128">GPU 做计算</text>
+<text x="148" y="218">系统内存放数据</text><text x="512" y="218">显存放数据</text>
+<path stroke="#436379" stroke-width="2" fill="none" d="M148 147v39M512 147v39M257 212h146l-9 -6m9 6-9 6M257 212l9 6m-9 -6 9 -6M148 238v46"/>
+<text x="330" y="196" font-size="16">复制数据</text>
+<rect x="18" y="284" width="624" height="46" rx="9" fill="#f8e2bb"/><text x="330" y="314">硬盘 · 保存视频文件和模型文件</text></svg>

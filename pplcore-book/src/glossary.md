@@ -68,6 +68,9 @@
 | **MPP** | 底层硬件抽象库（`libmpp.so`） | 管设备内存、图像算子、模型会话；没有它节点跑不起来 |
 | **ModelKey** | 决定"加载哪个模型"的三元组 | `(model_framework, model_path, device)` |
 | **model_framework** | 模型文件格式/框架 | `mge`、`trt`、`om`、`axmodel` 等 |
+| **Host / 主机端** | 发起和管理计算任务的一侧 | 独立显卡示例中，CPU 读取系统内存里的图片 |
+| **设备内存** | 供计算设备使用的存储 | GPU 可以使用显存，部分设备与 CPU 共享物理内存 |
+| **H2D / D2H** | 主机传到设备 / 设备传回主机 | 例如图片传入显卡，结果传回 CPU |
 | **device** | 在哪个硬件/后端上跑 | `cuda`、`lite_cuda`、`host`、`AX650N` 等；注意不同配置段的 `device` 含义不同 |
 | **borrow_input** | 是否借用模型输入内存做前处理 | 只能单输入、UInt8 等条件下才可用；失败自动关闭 |
 | **Filler** | 模型后处理器的统一接口 | `fill_frame` 新增目标；`fill_item` 给已有目标加属性 |
@@ -98,7 +101,7 @@
 | **read().await / write().await** | 拿读锁 / 写锁 | 读锁可多人；写锁要独占；读完记得 `drop(frame)` 释放 |
 | **cloned / parallelism** | 一个逻辑节点生成多份工作实例 | 为了吞吐；不是把模型复制 N 份到不同卡 |
 | **资源 / Resource** | 图生命周期共享的对象 | `mem_pool`（内存池）、模型等；重模型/内存池要放顶层共享 |
-| **mem_pool** | 提前申请好的一块设备/主机内存池 | 按形状取块，避免频繁申请释放 |
+| **mem_pool** | [管理和复用主机或设备内存块的池](tensor.md) | 按形状取块，避免频繁申请释放 |
 | **filtered_nodes** | 每个目标身上记着"哪些节点不再看它" | 跟踪器把不合格目标屏蔽给指定的下游报警节点 |
 | **related_nodes** | 节点配置里声明的关联下游 | 例如跟踪器的 `related_nodes = ["MainGraphInference::sundry_alert"]` |
 

@@ -363,6 +363,10 @@ let result = flow_rs::rt::task::spawn_blocking(move || config.execute().wait()).
    - 返回的 `SessionResult` 里可以按序号取输出。
 7. **调试存输出**：`debug_mode` 时把输出逐张存 `.npy`。
 
+### 模型算完了，CPU 就能读结果了吗？
+
+假设 GPU 已经在显存里写好了类别分数。若下一步也在同一设备上计算，就有机会接着使用这份数据。如果下一步是主机端的 Rust 代码，它要能读到已经完成的结果。下面看到 `to_host`，先检查输出原本在哪里，再看它是否请求复制和何时同步。只从函数名推断每次都搬一整张原图会算错，当前要读的可能只是一张分数表。
+
 ## 4. 输出回来了：Shadow 与 Filler
 
 <details class="source"><summary>读源码 · 按需准备 Host 视图</summary>

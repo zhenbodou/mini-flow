@@ -5,6 +5,8 @@
 
 ## 1. 本书依据
 
+新增预备篇与跨帧裁图加餐按本机 `pplcore-std 0.6.69`（提交 `17b5298`）核对。内存池底层依赖为 `blob-proxy 2.0.2`。下表 S 指原书摘录的历史版本，行号可能变化，优先搜索函数名。
+
 | 书中标记 | 本机位置或来源 | 角色 |
 |---|---|---|
 | **S** | `/data/algorithm_warehouse/pplcore-rs-std`，crate `pplcore-std` 0.6.65，提交 `1a34e1a` | 主要讲解对象（视觉标准库） |
@@ -72,7 +74,7 @@
 |---|---|
 | `CropResize` | `src/image_ops/crop_resize.rs:422` |
 | `CropResizeAlign` | `src/image_ops/crop_resize_align.rs:169` |
-| `CropResizeBatch` | `src/image_ops/crop_resize_batch.rs:368` |
+| `CropResizeBatch` | `src/image_ops/crop_resize_batch.rs:345` |
 | `CropResizeModel` | `src/image_ops/crop_resize_model.rs:193` |
 | `CropResizeModelBS` | `src/image_ops/crop_resize_model_bs.rs:387` |
 
@@ -100,7 +102,7 @@
 |---|---|---|
 | `pplcore_std::MainGraphPreprocess` | `src/nodes/graph_preprocess.rs:244` | 搬内存/转颜色 + 塞入整图 `IMAGE` 目标 |
 | `pplcore_std::SyncInference` | `src/nodes/sync_inference.rs:365` | 选目标 + 组批 + 前处理 + 推理 + 后处理一体 |
-| `pplcore_std::SyncInferenceBatch` | `src/nodes/sync_inference_batch.rs` | [仅本地工作区，跨帧裁图与推理](batch-local.md) |
+| `pplcore_std::SyncInferenceBatch` | `src/nodes/sync_inference_batch.rs` | [0.6.69 跨帧裁图与推理](batch-local.md) |
 | `pplcore_std::AsyncInference` | `src/nodes/async_inference.rs:279` | 接收已处理的图像，执行模型及回填 |
 | `pplcore_std::ImageProcess` | `src/nodes/image_process.rs:184` | 独立前处理节点 |
 | `pplcore_std::ImageProcessBatch` | `src/nodes/image_process_batch.rs:377` | 跨帧组批的前处理 |

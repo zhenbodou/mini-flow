@@ -16,6 +16,14 @@
            → 找它调用的 ImageOp / Model / Filler / FilterBase
 ```
 
+## 第一次打开目录，只看三个地方
+
+在编辑器里打开 `/data/algorithm_warehouse/pplcore-rs-std`。文件名后缀 rs 表示用 Rust 语言写的代码。现在不用会写 Rust。
+
+1. 打开 `Cargo.toml`。找到 `[package]` 下面的 name。看到 `pplcore-std` 就知道这个目录提供的库叫什么。目录名比库名多了 rs，看到两种拼法不用去找第二份代码。
+2. 打开 `src/lib.rs`。看到 `pub mod nodes;` 时，读成「这里对外提供一组叫 nodes 的代码」。同一页还能找到 image_ops、models、resources。这个文件像目录页，许多功能由别的文件实现。
+3. 打开 `src/nodes/graph_preprocess.rs`。搜索 `original_image`。先认出它在取「原始画面」这份资料，然后合上文件。在[入口节点](entry.md)里我们会逐行读它下面的判断。
+
 ## 1. mini-flow 的记忆，哪些能带过来
 
 | mini-flow 里学过的 | 真实工程里的对应 | 可以带过来的直觉 | 必须重新确认的地方 |

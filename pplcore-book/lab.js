@@ -112,3 +112,19 @@
     drawVotes();
   }
 })();
+
+(() => {
+  const lesson = document.getElementById("memory-lesson");
+  if (!lesson) return;
+  const read = id => document.getElementById(id).value;
+  function update() {
+    const [w, h] = read("mem-shape").split(",").map(Number);
+    const size = Number(read("mem-type"));
+    const count = Number(read("mem-count"));
+    const bytes = w * h * 3 * size * count;
+    document.getElementById("mem-answer").textContent =
+      `${count} 张图 · ${w} × ${h} × 3 × ${size} × ${count} = ${bytes.toLocaleString("en-US")} B（约 ${(bytes / 1048576).toFixed(2)} MiB）`;
+  }
+  lesson.addEventListener("input", update);
+  update();
+})();
