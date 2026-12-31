@@ -95,8 +95,9 @@ fn default_05f32() -> f32 {
 
 ```text
 duration        = rule.duration（为 0 时用 default_window_seconds）
-window_size     = duration × get_fps().video_fps      （取整成 usize）
-vote_threshold  = window_size × window_percentage     （取整成 usize）
+raw_window      = duration × get_fps().video_fps      （先保留小数）
+window_size     = raw_window 转为 usize
+vote_threshold  = (raw_window × window_percentage) 转为 usize
 ```
 
 注意：
@@ -110,6 +111,10 @@ vote_threshold  = window_size × window_percentage     （取整成 usize）
 window_size = 2 × 2 = 4 个位置
 vote_threshold = 4 × 0.5 = 2 票
 ```
+
+拿一个特意带小数的例子。假设持续 1.2 秒、视频每秒 4 帧、比例为 0.7。先算 1.2 × 4 = 4.8，再算 4.8 × 0.7 = 3.36。源码在最后才分别转为整数，于是窗口长度为 4、所需票数为 3。如果先把 4.8 截成 4，再乘 0.7 就会错误地得到 2 票。这里对正数取整数部分，不做四舍五入。
+
+当新规则算出的窗口长度改变，源码会先调用 reset。排查“改了持续时间后为什么突然不报”，可以先比较调整前后的窗口长度，再看新窗口攒了多少历史。
 
 ### 2.3 滑动窗口怎么记：一个位图
 

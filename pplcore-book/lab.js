@@ -91,7 +91,7 @@
       for (const id of ["box-b", "b-caption"]) byId(id).setAttribute("x", 10 + x);
       byId("iou-answer").textContent =
         x + " px · 交集 " + area + " · IoU ≈ " + iou.toFixed(3) +
-        (iou > 0.3 ? " · 只留 A" : " · 保留 A 和 B");
+        (iou >= 0.3 ? " · 只留 A" : " · 保留 A 和 B");
     }
     shift.addEventListener("input", drawOverlap);
     drawOverlap();
