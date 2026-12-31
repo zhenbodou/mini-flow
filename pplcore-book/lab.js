@@ -128,3 +128,29 @@
   lesson.addEventListener("input", update);
   update();
 })();
+
+(() => {
+  const panel = document.getElementById("case-trace");
+  if (!panel) return;
+  const read = key => document.getElementById("trace-" + key).value;
+  const report = document.getElementById("trace-report");
+  function replay() {
+    const limit = read("score");
+    const bits = read("history");
+    const seconds = Number(read("elapsed"));
+    const scoreOK = 0.83 >= Number(limit);
+    const votes = bits.split("1").length - 1;
+    const historyOK = bits[0] === "1" && bits[3] === "1" && votes >= 2;
+    const elapsedOK = seconds >= 3;
+    const lines = [
+      "① 分数　" + (scoreOK ? "通过，0.83 ≥ " : "拦下，0.83 < ") + limit,
+      "② 窗口　" + (!scoreOK ? "未执行" : historyOK ?
+        "通过，首尾都有候选，共 " + votes + " 票" : "拦下，最早一格没有候选"),
+      "③ 冷却　" + (!scoreOK || !historyOK ? "未执行" : elapsedOK ?
+        "通过，已过 " + seconds + " 秒，继续检查组合和去重" : "拦下，还差 1 秒")
+    ];
+    report.textContent = lines.join("\n");
+  }
+  panel.addEventListener("change", replay);
+  replay();
+})();

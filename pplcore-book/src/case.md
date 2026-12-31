@@ -375,6 +375,21 @@ if *PPLCORE_RS_DESCRIBE {
 
 如果前一关已经删除目标，后面的关卡可能根本没有这条目标的判定。记录时把“未执行”“执行后失败”“缺少日志无法判断”分成三种状态，别全部填成 false。
 
+**在同一个目标上重放这三次试验。** 固定目标分数 0.83，假定类别、大小、区域和遮罩均通过。只看分数、已走满的四格窗口和三秒冷却。每格代表一次观察，至少两票且首尾都要有候选。这里的时间差按同一冷却记录计算。每次改动都重新推算这一次判断，不会真的向历史追加一帧。
+
+<div class="vision-demo" id="case-trace">
+<label>有效门槛 <select id="trace-score"><option>0.90</option><option>0.83</option><option>0.50</option></select></label>
+<label>窗口（旧到新） <select id="trace-history"><option>0111</option><option>1001</option><option>1111</option></select></label>
+<label>距离上次通过 <select id="trace-elapsed"><option value="2">2 秒</option><option value="3">3 秒</option><option value="4">4 秒</option></select></label>
+<output id="trace-report" aria-live="polite">分数不足。窗口和冷却尚未执行。</output>
+</div>
+
+1. 先把门槛从 0.90 降到 0.83。相等也通过。画面依然没有事件，但第一个失败原因已经变成最早一格缺席。
+2. 把窗口从 0111 改成 1001。票数反而少了一张，为什么能通过？最早和当前都出现了，两票也达标。现在只差冷却时间。
+3. 把 2 秒改成 3 秒。三关全部通过，目标可以继续参加组合和去重。再把门槛改回 0.90，观察后两行为什么都显示“未执行”。
+
+如果你只能记住这道题的一点，就记住“改动有效”和“最终报警”可以分开验证。第二次查看日志时，先核实你改的那一关是否按预期改变了结果。
+
 ## 5. 留一份排查笔记模板
 
 ```text

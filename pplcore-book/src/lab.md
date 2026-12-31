@@ -88,6 +88,10 @@ rustc --edition=2021 --test --cfg 'feature="image_rs"' src/utils/batching.rs -o 
 "$work/batch-tests"
 ```
 
+这里的 rustc 是 Rust 编译器。加上 --test 后，它会把这个文件里的测试编成一个可以运行的小程序。第一条带 rustc 的命令负责生成程序，最后一行才真正执行测试。临时目录只保存本次生成的程序。
+
+有些版本的编译器会显示两条 mismatched_lifetime_syntaxes 警告，指出 Batch 类型里借用期限的写法可以更明确。先分清 warning 和 error，再看最后的 test result。即使三个测试都通过，证明的范围也只是这几个组批样例，不包括模型和报警链。
+
 预期看到 3 个测试通过：`test_basis`、`test_big_inputs`、`dump_channels_follow_split_batches`。
 
 <details class="source"><summary>读源码 · 基础拆批和超长输入的断言</summary>

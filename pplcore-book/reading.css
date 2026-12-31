@@ -29,3 +29,5 @@ details.source pre {margin:.7em 0 .3em}
 .vision-demo input { accent-color: #168576; vertical-align: middle; }
 .vision-demo input[type=range] { width: min(42vw, 340px); }
 .vision-demo output { display: block; font-weight: bold; padding: 1rem; background: rgba(22,133,118,.12); }
+#trace-report { white-space: pre-line; }
+.vision-demo select { font: inherit; padding: .2em; }
